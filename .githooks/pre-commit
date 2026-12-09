@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+export GIT_PAGER=cat GH_PAGER=cat PIP_NO_INDEX=1
+
+if ! git diff --cached --quiet --diff-filter=ACMRT -- \
+    ':(icase,glob)**/*.whl' ':(icase,glob)**/*.key' \
+    ':(icase,glob)**/*.sqlite*' ':(icase,glob)**/*.db*'
+then
+    echo "Staged artifact check failed (wheel, key, or database path)." >&2
+    exit 1
+fi
+exec gitleaks git --pre-commit --staged --redact --exit-code 1 .
