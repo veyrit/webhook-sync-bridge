@@ -5,7 +5,7 @@ backend-path = ["scripts"]
 
 [project]
 name = "webhook-sync-bridge"
-version = "1.0.0"
+version = "1.0.1"
 description = "Idempotent multi-source API sync and cryptographic webhook reliability bridge"
 requires-python = ">=3.13,<3.14"
 license = "MIT"

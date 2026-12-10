@@ -1,49 +1,49 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="644" viewBox="0 0 1200 644" role="img" aria-labelledby="title desc">
 <title id="title">Webhook sync bridge architecture</title>
-<desc id="desc">Signed webhook bodies and cursor-bound loopback poll pages pass HMAC verification before JSON parsing. SQLite records admission, watermarks and cursors. A fenced worker posts eligible events to an idempotent target and records delivery or a dead letter. The verifier replays both audit chains.</desc>
+<desc id="desc">Signed push and poll inputs pass HMAC verification before JSON parsing. SQLite records events and their entity watermarks, cursor checkpoints and audit history. The worker makes at-least-once HTTP POST attempts. A target can apply one side effect for repeated POSTs by atomically persisting the Idempotency-Key with the effect and honoring that key on retry. The fencing token protects local SQLite settlement. Operators can inspect and replay dead letters. The ledger verifier checks both audit chains.</desc>
 <rect width="1200" height="644" fill="#f7f8f3"/>
-<text x="36" y="41" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="700" fill="#00685c">WEBHOOK SYNC BRIDGE</text>
-<text x="36" y="88" font-family="Inter,Arial,sans-serif" font-size="38" font-weight="700" fill="#122e38">From signed ingress to settled delivery</text>
-<text x="36" y="122" font-family="Inter,Arial,sans-serif" font-size="19" font-weight="400" fill="#39555d">Authentication covers the original bytes. SQLite commits the decision and its audit record together.</text>
-<path d="M264 211 H285 V255 H310 M264 302 H285 V255 M300 248 L310 255 L300 262" fill="none" stroke="#00685c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-<path d="M539 255 H583 M573 248 L583 255 L573 262" fill="none" stroke="#00685c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="26" y="41" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="700" fill="#00685c">WEBHOOK SYNC BRIDGE</text>
+<text x="26" y="90" font-family="Inter,Arial,sans-serif" font-size="33" font-weight="700" fill="#122e38">From signed ingress to settled delivery</text>
+<text x="26" y="126" font-family="Inter,Arial,sans-serif" font-size="17" font-weight="400" fill="#39555d">SQLite commits each admission decision and its audit record in one transaction.</text>
+<path d="M349 206 H365 V255 H382 M349 304 H365 V255 M372 248 L382 255 L372 262" fill="none" stroke="#00685c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M644 255 H677 M667 248 L677 255 L667 262" fill="none" stroke="#00685c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
 <path d="M680 361 V403 H480 V452 M473 442 L480 452 L487 442" fill="none" stroke="#00685c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
 <path d="M1055 361 V452 M1048 442 L1055 452 L1062 442" fill="none" stroke="#00685c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-<path d="M318 520 H264 M274 513 L264 520 L274 527" fill="none" stroke="#00685c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-<path d="M614 493 H664 M654 486 L664 493 L654 500" fill="none" stroke="#00685c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-<path d="M664 541 H614 M624 534 L614 541 L624 548" fill="none" stroke="#00685c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-<rect x="36" y="170" width="228" height="82" rx="8" fill="#ffffff" stroke="#122e38" stroke-width="2"/>
-<text x="54" y="204" font-family="Inter,Arial,sans-serif" font-size="23" font-weight="700" fill="#122e38">Push webhooks</text>
-<text x="54" y="232" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#39555d">Timestamp + raw body</text>
-<rect x="36" y="262" width="228" height="82" rx="8" fill="#ffffff" stroke="#122e38" stroke-width="2"/>
-<text x="54" y="296" font-family="Inter,Arial,sans-serif" font-size="21" font-weight="700" fill="#122e38">Loopback API poller</text>
-<text x="54" y="324" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#39555d">Signed cursor + page</text>
-<rect x="310" y="187" width="229" height="136" rx="8" fill="#e0f2eb" stroke="#00685c" stroke-width="2"/>
-<text x="328" y="224" font-family="Inter,Arial,sans-serif" font-size="24" font-weight="700" fill="#122e38">Key-ring HMAC</text>
-<text x="328" y="260" font-family="Inter,Arial,sans-serif" font-size="18" font-weight="400" fill="#122e38">Verify before JSON</text>
-<text x="328" y="291" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#39555d">Active or retiring key</text>
-<rect x="583" y="157" width="581" height="204" rx="8" fill="#122e38" stroke="#122e38" stroke-width="2"/>
-<text x="607" y="198" font-family="Inter,Arial,sans-serif" font-size="29" font-weight="700" fill="#ffffff">SQLite STRICT store</text>
-<text x="607" y="236" font-family="Inter,Arial,sans-serif" font-size="21" font-weight="400" fill="#ffffff">Inbox and entity high-water marks</text>
-<text x="607" y="269" font-family="Inter,Arial,sans-serif" font-size="19" font-weight="400" fill="#ffffff">Per-source cursor checkpoints</text>
-<text x="607" y="301" font-family="Inter,Arial,sans-serif" font-size="19" font-weight="400" fill="#ffffff">Admission and delivery hash chains</text>
-<text x="607" y="335" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#b5dad3">FULL synchronous writes  /  DELETE rollback journal</text>
-<text x="492" y="432" font-family="Inter,Arial,sans-serif" font-size="15" font-weight="400" fill="#00685c">Claim eligible event</text>
-<text x="966" y="416" font-family="Inter,Arial,sans-serif" font-size="15" font-weight="400" fill="#00685c">Replay history</text>
-<rect x="36" y="452" width="228" height="140" rx="8" fill="#ffffff" stroke="#122e38" stroke-width="2"/>
-<text x="54" y="490" font-family="Inter,Arial,sans-serif" font-size="22" font-weight="700" fill="#122e38">Idempotent target</text>
-<text x="54" y="525" font-family="Inter,Arial,sans-serif" font-size="17" font-weight="400" fill="#122e38">Loopback HTTP POST</text>
-<text x="54" y="556" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#39555d">Stable Idempotency-Key</text>
-<rect x="318" y="452" width="296" height="140" rx="8" fill="#e0f2eb" stroke="#00685c" stroke-width="2"/>
-<text x="336" y="490" font-family="Inter,Arial,sans-serif" font-size="22" font-weight="700" fill="#122e38">Fenced delivery worker</text>
-<text x="336" y="525" font-family="Inter,Arial,sans-serif" font-size="18" font-weight="400" fill="#122e38">Causal order and backoff</text>
-<text x="336" y="556" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#39555d">Lease recovery and settlement</text>
-<rect x="664" y="452" width="235" height="140" rx="8" fill="#ffffff" stroke="#122e38" stroke-width="2"/>
-<text x="682" y="490" font-family="Inter,Arial,sans-serif" font-size="22" font-weight="700" fill="#122e38">Dead-letter queue</text>
-<text x="682" y="525" font-family="Inter,Arial,sans-serif" font-size="17" font-weight="400" fill="#122e38">Inspect terminal errors</text>
-<text x="682" y="556" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#39555d">Replay to pending</text>
-<rect x="946" y="452" width="218" height="140" rx="8" fill="#ffffff" stroke="#122e38" stroke-width="2"/>
-<text x="964" y="490" font-family="Inter,Arial,sans-serif" font-size="23" font-weight="700" fill="#122e38">Ledger verifier</text>
-<text x="964" y="525" font-family="Inter,Arial,sans-serif" font-size="18" font-weight="400" fill="#122e38">Verify both chains</text>
-<text x="964" y="556" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#39555d">Reconcile stored state</text>
+<path d="M310 520 H285 M295 513 L285 520 L295 527" fill="none" stroke="#00685c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M637 493 H661 M651 486 L661 493 L651 500" fill="none" stroke="#00685c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M661 541 H637 M647 534 L637 541 L647 548" fill="none" stroke="#00685c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<rect id="push" x="26" y="166" width="323" height="80" rx="8" fill="#ffffff" stroke="#122e38" stroke-width="2"/>
+<text id="push-title" x="42" y="199" font-family="Inter,Arial,sans-serif" font-size="18" font-weight="700" fill="#122e38">Push webhooks</text>
+<text id="push-1" x="42" y="229" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#39555d">Timestamp + raw body</text>
+<rect id="poll" x="26" y="264" width="323" height="80" rx="8" fill="#ffffff" stroke="#122e38" stroke-width="2"/>
+<text id="poll-title" x="42" y="297" font-family="Inter,Arial,sans-serif" font-size="18" font-weight="700" fill="#122e38">Loopback API poller</text>
+<text id="poll-1" x="42" y="327" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#39555d">Signed cursor + page</text>
+<rect id="auth" x="382" y="187" width="262" height="136" rx="8" fill="#e0f2eb" stroke="#00685c" stroke-width="2"/>
+<text id="auth-title" x="398" y="225" font-family="Inter,Arial,sans-serif" font-size="20" font-weight="700" fill="#122e38">Key-ring HMAC</text>
+<text id="auth-1" x="398" y="262" font-family="Inter,Arial,sans-serif" font-size="15" font-weight="400" fill="#122e38">Verify before JSON</text>
+<text id="auth-2" x="398" y="293" font-family="Inter,Arial,sans-serif" font-size="15" font-weight="400" fill="#39555d">Active / retiring</text>
+<rect id="store" x="677" y="157" width="497" height="204" rx="8" fill="#122e38" stroke="#122e38" stroke-width="2"/>
+<text id="store-title" x="699" y="197" font-family="Inter,Arial,sans-serif" font-size="23" font-weight="700" fill="#ffffff">SQLite STRICT store</text>
+<text id="store-1" x="699" y="236" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#ffffff">Inbox and entity high-water marks</text>
+<text id="store-2" x="699" y="269" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#ffffff">Per-source cursor checkpoints</text>
+<text id="store-3" x="699" y="301" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#ffffff">Admission and delivery hash chains</text>
+<text id="store-4" x="699" y="334" font-family="Inter,Arial,sans-serif" font-size="15" font-weight="400" fill="#b5dad3">FULL sync / DELETE rollback journal</text>
+<text x="512" y="431" font-family="Inter,Arial,sans-serif" font-size="15" font-weight="400" fill="#00685c">Claim eligible event</text>
+<text x="860" y="409" font-family="Inter,Arial,sans-serif" font-size="15" font-weight="400" fill="#00685c">Replay history</text>
+<rect id="target" x="26" y="452" width="259" height="140" rx="8" fill="#ffffff" stroke="#122e38" stroke-width="2"/>
+<text id="target-title" x="40" y="490" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="700" fill="#122e38">Idempotent target</text>
+<text id="target-1" x="40" y="525" font-family="Inter,Arial,sans-serif" font-size="15" font-weight="400" fill="#122e38">Loopback HTTP POST</text>
+<text id="target-2" x="40" y="556" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#39555d">Idempotency-Key</text>
+<rect id="worker" x="310" y="452" width="327" height="140" rx="8" fill="#e0f2eb" stroke="#00685c" stroke-width="2"/>
+<text id="worker-title" x="326" y="490" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="700" fill="#122e38">Fenced delivery worker</text>
+<text id="worker-1" x="326" y="525" font-family="Inter,Arial,sans-serif" font-size="15" font-weight="400" fill="#122e38">Causal order + backoff</text>
+<text id="worker-2" x="326" y="556" font-family="Inter,Arial,sans-serif" font-size="15" font-weight="400" fill="#39555d">Recover expired leases</text>
+<rect id="dlq" x="661" y="452" width="254" height="140" rx="8" fill="#ffffff" stroke="#122e38" stroke-width="2"/>
+<text id="dlq-title" x="676" y="490" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="700" fill="#122e38">Dead-letter queue</text>
+<text id="dlq-1" x="676" y="525" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="400" fill="#122e38">Inspect failures</text>
+<text id="dlq-2" x="676" y="556" font-family="Inter,Arial,sans-serif" font-size="15" font-weight="400" fill="#39555d">Replay to pending</text>
+<rect id="verifier" x="940" y="452" width="234" height="140" rx="8" fill="#ffffff" stroke="#122e38" stroke-width="2"/>
+<text id="verifier-title" x="956" y="490" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="700" fill="#122e38">Ledger verifier</text>
+<text id="verifier-1" x="956" y="525" font-family="Inter,Arial,sans-serif" font-size="15" font-weight="400" fill="#122e38">Both hash chains</text>
+<text id="verifier-2" x="956" y="556" font-family="Inter,Arial,sans-serif" font-size="15" font-weight="400" fill="#39555d">Reconcile state</text>
 </svg>

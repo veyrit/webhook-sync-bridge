@@ -245,6 +245,18 @@ RELEASE_CASES = {
 }
 
 
+PATCH_CASES = {
+    "scripts/architecture": [
+        (ARCH + "connector_clearance", "distance2 < (8 + radius) ** 2", "distance2 < radius ** 2"),
+        (ARCH + "panel_inset_clearance", "inset < 8", "inset < 0"),
+        (ARCH + "exterior_clearance", "exterior2 < 8 ** 2", "exterior2 == 0"),
+        (ARCH + "panel_pair_clearance", "panel_gap2 < 8 ** 2", "panel_gap2 == 0"),
+        (ARCH + "viewport_text_margin", "margin < 8", "margin < 0"),
+        (ARCH + "text_pair_clearance", "separation2 < 4 ** 2", "separation2 == 0"),
+    ],
+}
+
+
 def probe(test):
     # Explicit path insertion under -I ensures execution of the private copy.
     sys.path.insert(0, str(Path.cwd()))
@@ -271,7 +283,7 @@ def run_tests(tree, test):
 
 def clean_control(tree):
     result = run_tests(tree, "all")
-    if result["ran"] < 385 or any(result[key] for key in
+    if result["ran"] < 403 or any(result[key] for key in
                                  ("failures", "errors", "skipped", "unexpected", "expected")):
         raise RuntimeError(f"clean control failed: {result}")
     return result["ran"]
@@ -308,14 +320,15 @@ def main():
         copy_inputs(ROOT, clean)
         before = clean_control(clean)
         jobs = [(clean, module, *case)
-                for group in (CASES, DELIVERY_CASES, RELEASE_CASES) for module, cases in group.items() for case in cases]
+                for group in (CASES, DELIVERY_CASES, RELEASE_CASES, PATCH_CASES)
+                for module, cases in group.items() for case in cases]
         with ProcessPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
             results = list(pool.map(check_case, jobs))
         for test_id, failure in results:
             print(f"FAILED {test_id}: {failure}" if failure else f"KILLED {test_id}")
         after = clean_control(clean)
         killed = sum(failure is None for _, failure in results)
-        if killed != len(jobs) or len(jobs) < 163 or before != after:
+        if killed != len(jobs) or len(jobs) < 169 or before != after:
             raise SystemExit(f"Mutation verification failed ({killed}/{len(jobs)} kills)")
         print(f"MUTATIONS PASS {killed}/{len(jobs)}; clean controls passed before and after")
 

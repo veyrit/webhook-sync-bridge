@@ -16,7 +16,7 @@ Each section identifies the implementation and a test that exercises the stated 
 
 ## Delivery
 
-`webhook_bridge/store.py::claim_next_delivery` checks earlier unfinished events for the same entity. `webhook_bridge/delivery.py::deliver_batch` sends the POST outside the write transaction. `webhook_bridge/store.py::settle_delivery` checks the fencing token before settlement. A crash can separate a successful remote effect from its local receipt. The fixture's target atomically records an idempotency key and an effect, so two POSTs after such a crash can produce one effect. See `tests/test_store.py::StoreTests.test_causal_predecessor_blocks_until_delivered`, `tests/test_delivery.py::DeliveryTests.test_wire_contract` and `tests/test_delivery.py::DeliveryTests.test_crash_after_target_effect`.
+`webhook_bridge/store.py::claim_next_delivery` checks earlier unfinished events for the same entity. `webhook_bridge/delivery.py::deliver_batch` sends the POST outside the write transaction. `webhook_bridge/store.py::settle_delivery` checks the fencing token before settlement. Outbound HTTP POST attempts are at-least-once. A crash after the target applies an effect can cause the worker to POST again with the same `Idempotency-Key`. The target must check and persist that key atomically with the effect to suppress a duplicate. The fixture exercises this crash window. See `tests/test_store.py::StoreTests.test_causal_predecessor_blocks_until_delivered`, `tests/test_delivery.py::DeliveryTests.test_wire_contract` and `tests/test_delivery.py::DeliveryTests.test_crash_after_target_effect`.
 
 ## Recovery
 
@@ -41,6 +41,21 @@ At seed 20261210 the workload records 5,017 admission decisions. The independent
 ## Demo and release
 
 `scripts/demo.py::run_demo` drives the signed feed and idempotent target with ephemeral secrets. `scripts/release_candidate.py::build` packages its deterministic before/after projections with the wheel and `docs/architecture.svg`. `scripts/evidence_png.py::stored_stream` emits uncompressed DEFLATE blocks. `scripts/release_candidate.py::verify_tree` checks the closed inventory, permissions, checksums and pinned manifest before publication. `scripts/architecture.py::render` generates the diagram. See `tests/test_release_candidate.py::PngTests.test_stored_block_boundaries`, `tests/test_release_candidate.py::ReleaseTests.test_content_manifest`, `tests/test_release_candidate.py::ReleaseTests.test_extra_entry` and `tests/test_architecture.py::ArchitectureTests.test_generated_diagram`.
+
+Version 1.0.1 changes the diagram and package metadata. The bridge runtime is byte-identical to v1.0.0. The gate runs 403 tests and 169 mutations, including regression tests that place a label on the old replay connector and just inside each clearance limit. `scripts/architecture.py::validate` measures conservative text bounds, stroked connectors (including arrowhead wings) and panel borders using exact rational arithmetic. Labels need 8 px from connectors and panel borders, panels need 8 px between their strokes, and every drawn object except the background needs an 8 px viewport margin. Text pairs need 4 px. See `tests/test_architecture.py::ArchitectureTests.test_generated_clearance_measurements` and `tests/test_architecture.py::ArchitectureTests.test_replay_history_old_connector_collision`.
+
+| v1.0.1 artifact or projection | SHA-256 |
+|---|---|
+| Wheel (ZIP_STORED) | `4116e5d6a407ae6aff459a5febf25913dd8416860b980f2ddb43485bd9383662` |
+| Architecture SVG | `80541d7f005f01de7b90bbf88c7ddb66d63fffadcdfedb78d43288cbf9f07f4c` |
+| Before evidence JSON | `f5da96a0d3e3fbb22f163d18f484b31abc69cb5655f3e8e3af16d32198306007` |
+| After evidence JSON | `451a139da5802a75add8595e09e77f97d5dea2f05625c8c5ae8552ec0951d83a` |
+| Before PNG | `b690f40451e31adf445ad7368b38dc58e539c3831f7438dfa09fc9d0cca8ecce` |
+| After PNG | `30301a3c0258c83d5d5c855f596b769c39917df09fe47221b9be18f21a232c3a` |
+| Release manifest | `c1ba4505fba5e84d4d7c665d6737e36c0129646fcfb182033ed0840bea6817ff` |
+| SHA256SUMS | `c59d353492a7a0aa30e7573576fcd60aebef679f8f663507911821374b301fca` |
+| Stress oracle | `abaad9289d6cb7eaba7512f8161441836cd4d8c1d6e7f8b683c15f703d9c8d9c` |
+| Stress outputs | `47657cb3734e14ddcfeca82bcf3cc4e690dcae3622b1039e14c4c41143811afc` |
 
 ## Trust boundaries
 

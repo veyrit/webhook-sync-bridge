@@ -65,12 +65,12 @@ def verify(work):
 
     unit = timed("unittest", "-m", "unittest", "discover", "-s", "tests", "-t", ".")
     tests = int(match_line(r"^Ran (\d+) tests? in .+$", unit))
-    if tests < 385 or unit.splitlines()[-1] != "OK":
+    if tests < 403 or unit.splitlines()[-1] != "OK":
         raise RuntimeError("unit suite incomplete")
     mutation = timed("mutations", "scripts/verify_mutations.py")
     killed, total = map(int, match_line(
         r"^MUTATIONS PASS (\d+)/(\d+); clean controls passed before and after$", mutation))
-    if killed != total or total < 163:
+    if killed != total or total < 169:
         raise RuntimeError("mutation suite incomplete")
     wheel = timed("wheel", "scripts/verify_wheel.py")
     digest = match_line(r"^WHEEL PASS ([a-f0-9]{64})$", wheel)
@@ -92,7 +92,7 @@ def verify(work):
     def file_digest(name):
         return hashlib.sha256((bundle / name).read_bytes()).hexdigest()
 
-    if file_digest("webhook_sync_bridge-1.0.0-py3-none-any.whl") != digest:
+    if file_digest("webhook_sync_bridge-1.0.1-py3-none-any.whl") != digest:
         raise RuntimeError("published wheel differs from verified wheel")
     report = {
         "tests": tests, "mutations_killed": killed, "mutations_total": total, "wheel_sha256": digest,

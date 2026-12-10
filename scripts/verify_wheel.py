@@ -25,7 +25,7 @@ from zipfile import ZIP_STORED, ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-STEM = "webhook_sync_bridge-1.0.0"
+STEM = "webhook_sync_bridge-1.0.1"
 INFO = STEM + ".dist-info/"
 FILENAME = STEM + "-py3-none-any.whl"
 MODULES = ("__init__", "__main__", "policy", "auth", "payload", "store", "cli", "poll", "delivery")
@@ -116,7 +116,7 @@ def inspect_wheel(wheel):
                 "wheel license bytes")
         metadata = BytesParser().parsebytes(archive.read(INFO + "METADATA"))
         for key, value in {
-            "Name": "webhook-sync-bridge", "Version": "1.0.0", "Requires-Python": ">=3.13,<3.14",
+            "Name": "webhook-sync-bridge", "Version": "1.0.1", "Requires-Python": ">=3.13,<3.14",
             "Summary": "Idempotent multi-source API sync and cryptographic webhook reliability bridge",
             "Metadata-Version": "2.4", "License-Expression": "MIT", "License-File": "LICENSE",
         }.items():
@@ -452,7 +452,7 @@ def main():
         installed_run = exercise(installed, work / "installed-run", env, keys)
         require(source_run == installed_run, "source and installed CLI receipts differ")
         wheel_digest = hashlib.sha256(wheel_data).hexdigest()
-        require(wheel_digest == "e9f4a776634aa24bd12a6bd637350a5cd4247d3614f8ca56155e5770bf1b47e4",
+        require(wheel_digest == "4116e5d6a407ae6aff459a5febf25913dd8416860b980f2ddb43485bd9383662",
                 "pinned wheel digest")
         print("WHEEL PASS", wheel_digest)
 

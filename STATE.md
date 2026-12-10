@@ -16,11 +16,11 @@ On the seeded workload, 5,017 admission decisions yielded 5,009 inbox rows. Of t
 
 The private Huawei benchmark receipt records median rates of 1,024.219 signed webhook admissions/s, 8,783.157 polled events/s, 80.555 fenced target deliveries/s and 11,691.055 verified events/s. Each stage processed 5,000 events in each of three fresh trials. See `README.md` for time and memory measurements and `docs/CLAIMS.md` for the evidence index.
 
-## Step 5 SQLite floor candidate
+## Released v1.0.0
 
 Hosted Tests run #48492915429 rejected Ubuntu 24.04's SQLite 3.45.1 at the former 3.46.1 version guard. The companion Secret scan run #48492915482 passed. The bridge now requires SQLite 3.37.0 or newer for STRICT tables and `PRAGMA table_list`. Ubuntu 24.04 (3.45.1), Debian 13 (3.46.1) and openSUSE Tumbleweed (3.54.1) meet this floor.
 
-The Huawei gate covers 385 tests and 163 mutations. The boundary test initializes and verifies a fresh database under each reported SQLite version. It expects rejection at 3.36.9 and acceptance at 3.37.0 and 3.45.1. The mutation suite checks both a floor that is too low and the former 3.46.1 floor. The source change updates the wheel, manifest and checksum index.
+The v1.0.0 gate covered 385 tests and 163 mutations. The boundary test initializes and verifies a fresh database under each reported SQLite version. It expects rejection at 3.36.9 and acceptance at 3.37.0 and 3.45.1. The mutation suite checks both a floor that is too low and the former 3.46.1 floor. The source change updates the wheel, manifest and checksum index.
 
 | Artifact or projection | SHA-256 |
 |---|---|
@@ -36,7 +36,26 @@ The Huawei gate covers 385 tests and 163 mutations. The boundary test initialize
 | Release manifest | `8cf399600f556c9c77659dc1ebef7189c57cb1e6e8ffae970b7972ecc6deb9d5` |
 | SHA256SUMS | `48e41b4c13bf14739a9067021ea566fce7ac89b16f16f43979a23f4f961e427f` |
 
-The candidate awaits independent read-only agy Auditor review.
+The v1.0.0 tag points to commit `5e2c9b6a311921b0b5c13d9344c08ea3ef2e538b`, tree `4f38f70164facddffb139d781c4e6ee4a8972c7a`. The release closeout at `010310238892cd7b4af1c6cb8902eaf5c5b65bba` on `closeout/utility6-v1.0.0` records GitHub release ID `476355361`, successful hosted Ubuntu gates and the physical Lenovo verification. The table above records the v1.0.0 candidate bundle.
+
+## v1.0.1 staged candidate
+
+The forward patch bumps the package version and moves diagram labels clear of connector shafts, arrowheads and panel borders. The 2D geometry gate uses conservative glyph widths and exact rational comparisons with stroke widths included. The clearance floor is 8 px for objects against the viewport, labels against paths and panel borders, and adjacent panel borders. Labels are separated by at least 4 px. Delivery documentation distinguishes at-least-once POST attempts, downstream deduplication by atomic `Idempotency-Key` handling, and local SQLite settlement protected by the fencing token.
+
+The gate covers 403 tests and 169 assertion-checked mutations. All 385 v1.0.0 test IDs and the ordered prefix of 163 mutations are retained. The private verified sample is stored under `.git/utility6-v1.0.1/release-candidate/`.
+
+| v1.0.1 artifact or projection | SHA-256 |
+|---|---|
+| Wheel (ZIP_STORED) | `4116e5d6a407ae6aff459a5febf25913dd8416860b980f2ddb43485bd9383662` |
+| Architecture SVG | `80541d7f005f01de7b90bbf88c7ddb66d63fffadcdfedb78d43288cbf9f07f4c` |
+| Before evidence JSON | `f5da96a0d3e3fbb22f163d18f484b31abc69cb5655f3e8e3af16d32198306007` |
+| After evidence JSON | `451a139da5802a75add8595e09e77f97d5dea2f05625c8c5ae8552ec0951d83a` |
+| Before PNG | `b690f40451e31adf445ad7368b38dc58e539c3831f7438dfa09fc9d0cca8ecce` |
+| After PNG | `30301a3c0258c83d5d5c855f596b769c39917df09fe47221b9be18f21a232c3a` |
+| Release manifest | `c1ba4505fba5e84d4d7c665d6737e36c0129646fcfb182033ed0840bea6817ff` |
+| SHA256SUMS | `c59d353492a7a0aa30e7573576fcd60aebef679f8f663507911821374b301fca` |
+| Stress oracle | `abaad9289d6cb7eaba7512f8161441836cd4d8c1d6e7f8b683c15f703d9c8d9c` |
+| Stress outputs | `47657cb3734e14ddcfeca82bcf3cc4e690dcae3622b1039e14c4c41143811afc` |
 
 ## Known Edge Cases
 
@@ -54,7 +73,7 @@ The candidate awaits independent read-only agy Auditor review.
 
 ## Exact Next Atomic Step
 
-Step 5 — Authorized GitHub push, green hosted `tests.yml` and `secret-scan.yml`, and physical Lenovo Debian 13 clean-room gate.
+Independent read-only review of the staged v1.0.1 patch.
 
 ## Six-step trajectory
 

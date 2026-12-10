@@ -23,7 +23,7 @@ if __name__ == "__main__":
 from scripts import build_wheel, evidence_png
 
 
-MANIFEST_SHA256 = "8cf399600f556c9c77659dc1ebef7189c57cb1e6e8ffae970b7972ecc6deb9d5"
+MANIFEST_SHA256 = "c1ba4505fba5e84d4d7c665d6737e36c0129646fcfb182033ed0840bea6817ff"
 BEFORE_PNG_SHA256 = "b690f40451e31adf445ad7368b38dc58e539c3831f7438dfa09fc9d0cca8ecce"
 AFTER_PNG_SHA256 = "30301a3c0258c83d5d5c855f596b769c39917df09fe47221b9be18f21a232c3a"
 WHEEL = build_wheel.FILENAME
@@ -52,7 +52,7 @@ def _metadata(payloads):
     files = [{"path": path, "bytes": len(payloads[path]), "sha256": _digest(payloads[path])}
              for path in sorted(PAYLOAD_LIMITS)]
     manifest = _json_bytes({"format_version": 1, "files": files, "project": "webhook-sync-bridge",
-                            "version": "1.0.0"})
+                            "version": "1.0.1"})
     hashes = {entry["path"]: entry["sha256"] for entry in files}
     hashes["manifest.json"] = _digest(manifest)
     checksums = "".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes)).encode("ascii")
