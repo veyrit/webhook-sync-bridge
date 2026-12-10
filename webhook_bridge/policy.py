@@ -17,11 +17,25 @@ class PolicyError(ValueError):
 
 
 @dataclass(frozen=True)
+class PollSpec:
+    max_page_bytes: int
+    max_events_per_page: int
+    max_pages_per_run: int
+    timeout_ms: int
+
+
+@dataclass(frozen=True)
 class SourceSpec:
     source_id: str
     max_skew_seconds: int
     allowed_event_types: frozenset[str]
     allowed_entity_types: frozenset[str]
+    ordering_namespace: str | None = None
+    poll: PollSpec | None = None
+
+    def __post_init__(self):
+        if self.ordering_namespace is None:
+            object.__setattr__(self, "ordering_namespace", self.source_id)
 
 
 @dataclass(frozen=True)
@@ -119,6 +133,24 @@ def _allowlist(values, pattern, count):
     return unique
 
 
+_SOURCE_FIELDS = {"source_id", "max_skew_seconds", "allowed_event_types", "allowed_entity_types"}
+_POLL_BOUNDS = {
+    "max_page_bytes": (1, 4_194_304),
+    "max_events_per_page": (1, 1_000),
+    "max_pages_per_run": (1, 100),
+    "timeout_ms": (100, 30_000),
+}
+
+
+def _poll_spec(obj):
+    if not closed(obj, *_POLL_BOUNDS):
+        raise PolicyError("invalid poll fields")
+    for name, (low, high) in _POLL_BOUNDS.items():
+        if not integer(obj[name], low, high):
+            raise PolicyError(f"invalid poll {name}")
+    return PollSpec(**obj)
+
+
 def load_policy(path):
     try:
         raw = read_regular(path, 256 * 1024)
@@ -135,18 +167,22 @@ def load_policy(path):
         raise PolicyError("invalid policy source count")
     sources = {}
     for item in obj["sources"]:
-        if not closed(item, "source_id", "max_skew_seconds", "allowed_event_types",
-                      "allowed_entity_types"):
+        if (type(item) is not dict or not _SOURCE_FIELDS <= item.keys()
+                or item.keys() - _SOURCE_FIELDS - {"ordering_namespace", "poll"}):
             raise PolicyError("invalid source fields")
         source = item["source_id"]
         if not token(source) or source in sources:
             raise PolicyError("invalid or repeated source ID")
         if not integer(item["max_skew_seconds"], 1, 86_400):
             raise PolicyError("invalid source clock skew")
+        namespace = item.get("ordering_namespace", source)
+        if not token(namespace):
+            raise PolicyError("invalid ordering namespace")
         sources[source] = SourceSpec(
             source, item["max_skew_seconds"],
             _allowlist(item["allowed_event_types"], EVENT_TYPE, 64),
             _allowlist(item["allowed_entity_types"], SLUG, 32),
+            ordering_namespace=namespace, poll=_poll_spec(item["poll"]) if "poll" in item else None,
         )
     digest = hashlib.sha256(canonical(obj).encode("ascii")).hexdigest()
     return Policy(obj["bridge_id"], obj["max_body_bytes"], sources, digest)

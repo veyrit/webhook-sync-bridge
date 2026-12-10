@@ -28,6 +28,10 @@ class Verification:
     timestamp: int | None = None
 
 
+# Webhook and poll verification have the same result contract.
+AuthResult = Verification
+
+
 def load_secrets(path):
     try:
         raw = read_regular(path, 65_536, private=True)
@@ -71,21 +75,45 @@ def require_coverage(policy, secrets):
         raise AuthConfigError("secret ring must cover every policy source")
 
 
-def _mac(secret, source_id, key_id, timestamp, raw_body):
-    parts = (b"webhook-bridge:v1:sig", source_id.encode("ascii"), key_id.encode("ascii"),
-             str(timestamp).encode("ascii"), raw_body)
+def _mac(secret, domain, source_id, key_id, timestamp, fields):
+    parts = (domain, source_id.encode("ascii"), key_id.encode("ascii"),
+             str(timestamp).encode("ascii"), *fields)
     framed = b"".join(struct.pack(">I", len(part)) + part for part in parts)
     return hmac.digest(secret, framed, "sha256").hex()
 
 
-def sign_webhook(secrets, source_id, key_id, timestamp, raw_body):
+def _sign(secrets, domain, source_id, key_id, timestamp, fields):
     key = secrets.get(source_id, {}).get(key_id)
     if key is None or key.status != "active":
         raise AuthConfigError("signing requires an active key")
     if not integer(timestamp, 0, MAX_INT):
         raise AuthConfigError("invalid timestamp")
-    mac = _mac(key.secret_bytes, source_id, key_id, timestamp, raw_body)
+    mac = _mac(key.secret_bytes, domain, source_id, key_id, timestamp, fields)
     return f"t={timestamp},kid={key_id},v1={mac}"
+
+
+def sign_webhook(secrets, source_id, key_id, timestamp, raw_body):
+    return _sign(secrets, b"webhook-bridge:v1:sig", source_id, key_id, timestamp, (raw_body,))
+
+
+def sign_poll_request(ring, source_id, timestamp, path_and_query) -> tuple[str, str]:
+    entries = ring.get(source_id, {})
+    active = [kid for kid, entry in entries.items() if entry.status == "active"]
+    if not active:
+        raise AuthConfigError("poll requests require an active source key")
+    key_id = min(active)
+    header = _sign(ring, b"webhook-bridge:v1:poll-req", source_id, key_id, timestamp,
+                   (path_and_query.encode("ascii"),))
+    return key_id, header
+
+
+def _response_fields(request_cursor, raw_page_bytes):
+    return ((request_cursor or "").encode("ascii"), raw_page_bytes)
+
+
+def sign_poll_response(ring, source_id, key_id, timestamp, request_cursor, raw_page_bytes) -> str:
+    return _sign(ring, b"webhook-bridge:v1:poll-resp", source_id, key_id, timestamp,
+                 _response_fields(request_cursor, raw_page_bytes))
 
 
 def _audit_key_id(header):
@@ -96,7 +124,7 @@ def _audit_key_id(header):
     return kids[0] if len(kids) == 1 and token(kids[0]) else ""
 
 
-def verify_webhook_signature(policy, secrets, source_id, header, raw_body, now_unix):
+def _verify(policy, secrets, source_id, header, now_unix, domain, fields):
     source = policy.sources.get(source_id)
     if source is None:
         return Verification("UNKNOWN_SOURCE", _audit_key_id(header))
@@ -108,7 +136,7 @@ def verify_webhook_signature(policy, secrets, source_id, header, raw_body, now_u
     timestamp, key_id, claimed = int(match[1]), match[2], match[3]
     key = secrets[source_id].get(key_id)
     secret = key.secret_bytes if key is not None else b"\x5a" * 32
-    expected = _mac(secret, source_id, key_id, timestamp, raw_body)
+    expected = _mac(secret, domain, source_id, key_id, timestamp, fields)
     valid = hmac.compare_digest(expected, claimed)
     if key is None:
         return Verification("UNKNOWN_KEY_ID", key_id, timestamp)
@@ -117,3 +145,14 @@ def verify_webhook_signature(policy, secrets, source_id, header, raw_body, now_u
     if abs(now_unix - timestamp) > source.max_skew_seconds:
         return Verification("TIMESTAMP_OUT_OF_SKEW", key_id, timestamp)
     return Verification(None, key_id, timestamp)
+
+
+def verify_webhook_signature(policy, secrets, source_id, header, raw_body, now_unix):
+    return _verify(policy, secrets, source_id, header, now_unix, b"webhook-bridge:v1:sig",
+                   (raw_body,))
+
+
+def verify_poll_response(policy, ring, source_id, header, request_cursor, raw_page_bytes,
+                         now_unix) -> AuthResult:
+    return _verify(policy, ring, source_id, header, now_unix, b"webhook-bridge:v1:poll-resp",
+                   _response_fields(request_cursor, raw_page_bytes))

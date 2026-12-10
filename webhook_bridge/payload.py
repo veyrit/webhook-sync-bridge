@@ -40,7 +40,8 @@ def _valid_strings(value):
     return True
 
 
-def parse_payload(raw_body, source_spec):
+def decode_body(raw_body):
+    """Decode one authenticated JSON document with the common wire limits."""
     if b"\x00" in raw_body or raw_body.startswith(b"\xef\xbb\xbf"):
         raise PayloadError("INVALID_UTF8_OR_FRAMING")
     try:
@@ -48,9 +49,17 @@ def parse_payload(raw_body, source_spec):
     except UnicodeDecodeError:
         raise PayloadError("INVALID_UTF8_OR_FRAMING") from None
     try:
-        obj = strict_json(text, 16)
+        return strict_json(text, 16)
     except ValueError:
         raise PayloadError("INVALID_JSON_SYNTAX_OR_DEPTH") from None
+
+
+def parse_payload(raw_body, source_spec):
+    return validate_envelope_obj(decode_body(raw_body), source_spec)
+
+
+def validate_envelope_obj(obj, source_spec):
+    """Validate one event from a depth-bounded, integer-only strict JSON document."""
     if not closed(obj, "idempotency_key", "entity_id", "event_type", "entity_type",
                   "source_sequence", "occurred_at_unix", "data"):
         raise PayloadError("INVALID_EVENT_ENVELOPE")

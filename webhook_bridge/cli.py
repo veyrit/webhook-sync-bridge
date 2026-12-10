@@ -6,7 +6,7 @@ import sqlite3
 import sys
 import time
 
-from . import auth, store
+from . import auth, poll, store
 from .policy import MAX_INT, canonical, load_policy, read_regular
 
 
@@ -33,19 +33,23 @@ def parser():
     sign = commands.add_parser("sign-webhook")
     ingest = commands.add_parser("ingest-webhook")
     verify = commands.add_parser("verify-ledger")
-    for command in (validate, init, ingest, verify):
+    sync = commands.add_parser("poll-sync")
+    for command in (validate, init, ingest, verify, sync):
         command.add_argument("--policy", required=command is not verify)
-    for command in (init, ingest, verify):
+    for command in (init, ingest, verify, sync):
         command.add_argument("--db", required=True)
-    for command in (sign, ingest):
+    for command in (sign, ingest, sync):
         command.add_argument("--secrets-file", required=True)
         command.add_argument("--source", required=True)
+    for command in (sign, ingest):
         command.add_argument("--payload-file", required=True)
+    sync.add_argument("--endpoint-url", required=True)
     init.add_argument("--now-unix", type=unix_time)
     sign.add_argument("--key-id", required=True)
     sign.add_argument("--timestamp", type=unix_time, required=True)
     ingest.add_argument("--signature", required=True)
-    ingest.add_argument("--now-unix", required=True, type=unix_time)
+    for command in (ingest, sync):
+        command.add_argument("--now-unix", required=True, type=unix_time)
     return root
 
 
@@ -68,6 +72,9 @@ def execute(args):
         return store.init_db(args.db, policy, now), 0
 
     ring = auth.load_secrets(args.secrets_file)
+    if args.command == "poll-sync":
+        receipt = poll.poll_sync(args.db, policy, ring, args.source, args.endpoint_url, args.now_unix)
+        return receipt, 0 if receipt["status"] == "ok" else 3
     auth.require_coverage(policy, ring)
     body = read_regular(args.payload_file, policy.max_body_bytes)
     receipt = store.ingest_webhook(args.db, policy, ring, args.source, args.signature,

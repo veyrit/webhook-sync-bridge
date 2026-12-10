@@ -110,11 +110,77 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(policy.PolicyError):
             self.load()
 
+    def test_previous_policy_digest(self):
+        loaded = self.load()
+        self.assertEqual(loaded.policy_sha256,
+                         "4e5a856a6410a01de2c6d70c19b187f1fa0c29a1b971f541d7bd04cd580c7b5a")
+        self.assertEqual(loaded.sources["store-1"].ordering_namespace, "store-1")
+        self.assertIsNone(loaded.sources["store-1"].poll)
+
+    def test_namespace_default(self):
+        spec = policy.SourceSpec("alpha", 1, frozenset(), frozenset())
+        self.assertEqual(spec.ordering_namespace, "alpha")
+
+    def test_namespace_explicit(self):
+        source = self.doc["sources"][0]
+        source["ordering_namespace"] = "inventory"
+        spec = self.load().sources["store-1"]
+        self.assertEqual(spec.ordering_namespace, "inventory")
+        self.assertIsNone(spec.poll)
+
+    def test_namespace_invalid(self):
+        source = self.doc["sources"][0]
+        for value in ("", None, False, 3, "Other", "a:b", "a" * 65):
+            with self.subTest(namespace=value), self.assertRaises(policy.PolicyError):
+                source["ordering_namespace"] = value
+                self.load()
+
+    def test_poll_optional_namespace(self):
+        source = self.doc["sources"][0]
+        source["poll"] = poll_options()
+        spec = self.load().sources["store-1"]
+        self.assertEqual(spec.ordering_namespace, "store-1")
+        self.assertEqual(spec.poll, policy.PollSpec(4096, 10, 3, 500))
+
+    def test_poll_closed_fields(self):
+        source = self.doc["sources"][0]
+        missing = poll_options()
+        del missing["max_pages_per_run"]
+        for obj in (None, [], missing, dict(poll_options(), redirects=True)):
+            with self.subTest(obj=obj), self.assertRaises(policy.PolicyError):
+                source["poll"] = obj
+                self.load()
+
+    def test_source_extensions_require_original_fields(self):
+        source = self.doc["sources"][0]
+        source.update(ordering_namespace="inventory", poll=poll_options())
+        del source["allowed_event_types"]
+        with self.assertRaises(policy.PolicyError):
+            self.load()
+
+    def test_poll_limits(self):
+        for field, low, high in (("max_page_bytes", 1, 4194304), ("max_events_per_page", 1, 1000),
+                                 ("max_pages_per_run", 1, 100), ("timeout_ms", 100, 30000)):
+            options = poll_options()
+            self.doc["sources"][0]["poll"] = options
+            for valid in (low, high):
+                options[field] = valid
+                self.assertEqual(getattr(self.load().sources["store-1"].poll, field), valid)
+            for invalid in (False, True, low - 1, high + 1, "1"):
+                with self.subTest(field=field, value=invalid), self.assertRaises(policy.PolicyError):
+                    options[field] = invalid
+                    self.load()
+
     def test_input_duplicate(self):
         text = json.dumps(self.doc).replace('"format_version": 1', '"format_version":1,"format_version":1')
         self.path.write_text(text)
         with self.assertRaises(policy.PolicyError):
             policy.load_policy(self.path)
+
+
+def poll_options():
+    return {"max_page_bytes": 4096, "max_events_per_page": 10,
+            "max_pages_per_run": 3, "timeout_ms": 500}
 
 
 def field_rejection(key, value, root):

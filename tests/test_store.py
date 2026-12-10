@@ -295,6 +295,11 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(store.StoreError):
             self.verify()
 
+        # Even removal of the matching watermark cannot hide a missing admission.
+        self.sql("DELETE FROM entity_watermarks")
+        with self.assertRaises(store.StoreError):
+            self.verify()
+
     def test_missing_admission(self):
         self.ingest()
         self.sql("DELETE FROM admission_audit")
@@ -367,3 +372,26 @@ os._exit(19)
         self.assertEqual(self.ingest()["decision"], "duplicate_ignored")
         self.assertEqual(self.verify()["audit_records"], 2)
         self.assertFalse(journal.exists())
+
+    def test_legacy_store_rejected_without_changes(self):
+        legacy = self.root / "step1"
+        legacy.touch(mode=0o600)
+        with closing(sqlite3.connect(legacy)) as conn:
+            conn.execute(store.SCHEMA["bridge_meta"])
+            ddl = store.SCHEMA["inbox_events"]
+            start = ddl.index("        ingress_kind")
+            end = ddl.index("        duplicate_count")
+            conn.execute(ddl[:start] + "        delivery_state TEXT NOT NULL CHECK (delivery_state IN ('pending')),\n" + ddl[end:])
+            conn.execute(store.SCHEMA["admission_audit"])
+            conn.execute("INSERT INTO bridge_meta VALUES (1, 'bridge', ?, 2)", ("0" * 64,))
+            conn.execute("PRAGMA user_version=1")
+            conn.commit()
+        before = legacy.read_bytes()
+        legacy.chmod(0o400)
+        with self.assertRaisesRegex(store.StoreError, "schema"):
+            store.verify_ledger(legacy, self.policy)
+        self.assertEqual(legacy.read_bytes(), before)
+        legacy.chmod(0o600)
+        with self.assertRaisesRegex(store.StoreError, "schema"):
+            store.ingest_webhook(legacy, self.policy, self.ring, "orders", self.header, self.raw, 11)
+        self.assertEqual(legacy.read_bytes(), before)

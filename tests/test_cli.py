@@ -173,6 +173,61 @@ class CliTests(unittest.TestCase):
         self.policy.write_text(json.dumps(self.spec))
         self.invoke("verify-ledger", "--db", self.db, "--policy", self.policy, rc=2)
 
+    def poll(self, endpoint="http://127.0.0.1:1/events", rc=0, source="billing"):
+        return self.invoke("poll-sync", "--policy", self.policy, "--db", self.db,
+                           "--secrets-file", self.secret, "--source", source,
+                           "--endpoint-url", endpoint, "--now-unix", 100, rc=rc)
+
+    def enable_poll(self):
+        self.spec["sources"][0]["poll"] = {
+            "max_page_bytes": 4096, "max_events_per_page": 2, "max_pages_per_run": 2,
+            "timeout_ms": 1000,
+        }
+        self.policy.write_text(json.dumps(self.spec))
+        self.init()
+
+    def test_poll_disabled(self):
+        self.init()
+        with patch.object(cli.poll, "fetch_page", side_effect=AssertionError("network reached")):
+            self.poll(rc=2)
+        self.assertEqual(self.invoke("verify-ledger", "--db", self.db)["audit_records"], 0)
+
+    def test_poll_unknown_source(self):
+        self.enable_poll()
+        with patch.object(cli.poll, "fetch_page", side_effect=AssertionError("network reached")):
+            self.poll(rc=2, source="absent")
+        self.assertEqual(self.invoke("verify-ledger", "--db", self.db)["source_cursors"], {})
+
+    def test_poll_invalid_endpoint(self):
+        self.enable_poll()
+        self.poll("http://localhost:1/events", rc=2)
+        self.assertEqual(self.invoke("verify-ledger", "--db", self.db)["audit_records"], 0)
+
+    def test_poll_denial_exit(self):
+        self.enable_poll()
+        with patch.object(cli.poll, "fetch_page", return_value=(b"invalid", "")):
+            denied = self.poll(rc=3)
+        self.assertEqual(denied["reason_code"], "MALFORMED_SIGNATURE_HEADER")
+        self.assertEqual(denied["status"], "denied")
+        self.assertEqual(denied["pages_committed"], 0)
+        self.assertIsNone(denied["cursor_after"])
+        ledger = self.invoke("verify-ledger", "--db", self.db)
+        self.assertEqual(ledger["audit_records"], 1)
+        self.assertEqual(denied["head_chain_sha256"], ledger["head_chain_sha256"])
+
+    def test_poll_transport_error(self):
+        self.enable_poll()
+        with patch.object(cli.poll, "fetch_page", side_effect=cli.poll.PollTransportError("timeout")):
+            self.poll(rc=2)
+        self.assertEqual(self.invoke("verify-ledger", "--db", self.db)["audit_records"], 0)
+
+    def test_poll_requires_full_coverage(self):
+        self.enable_poll()
+        self.spec["sources"].append(dict(self.spec["sources"][0], source_id="other"))
+        self.policy.write_text(json.dumps(self.spec))
+        with patch.object(cli.poll, "fetch_page", side_effect=AssertionError("network reached")):
+            self.poll(rc=2)
+
     def test_parallel_process_retries(self):
         self.init()
         header = self.sign()["header"]

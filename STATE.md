@@ -2,11 +2,15 @@
 
 ## Completed
 
-None yet.
+Step 1 was committed at `7bbdd63cfb8a10e1061aa580922837f9baceb7c9` with 190 unit tests and 58 assertion-killed mutations.
 
-## Step 1 Staged Candidate
+## Step 2 Staged Candidate
 
-Policy validation, key-ring signing and verification, webhook admission, idempotent SQLite inbox, chained audit receipts and read-only ledger verification. The candidate includes the offline wheel backend, installation and parity checks, mutation controls, CI workflows and staged-file hook. Independent read-only agy Auditor review precedes any commit.
+Push and pull admissions share a monotonic watermark per ordering namespace and entity. A stale event remains available for idempotency tracking and audit as superseded. The loopback HTTP/1.1 poller signs requests, authenticates cursor-bound responses, and checkpoints each fully admitted page in a single inbox, watermark and audit transaction. The ledger verifier reconstructs ordering from the inbox and checks each source checkpoint against the audit history.
+
+The candidate gate exercises 268 unit tests and 98 targeted mutations, including both clean controls. The wheel fixture compares the source and installed CLI on the five-attempt Step 1 audit head and a signed multi-page poll sharing its ordering namespace with webhook events.
+
+Independent read-only agy Auditor review is the next action for this candidate.
 
 ## Known Edge Cases
 
@@ -16,10 +20,13 @@ Policy validation, key-ring signing and verification, webhook admission, idempot
 - For an unknown source that cannot be represented as a policy slug, the denial receipt and audit row use an empty source ID.
 - Private file permissions and single-link checks apply to keys and databases. Source and policy checkouts can use mode 0664.
 - The local chain can be recomputed by an operator with write access. An independently retained head provides a comparison point.
+- Distinct sources can share a namespace when they use the same sequence domain. Changing the namespace of a populated source is a store error.
+- Each nonempty page must advance its cursor. An empty terminal page echoes the requested cursor. A denied later page preserves the earlier committed prefix.
+- Step 1 and Step 2 use different pre-release table definitions at user_version 1. Keep the original Step 1 store and initialize a fresh Step 2 database.
 
 ## Exact Next Atomic Step
 
-Step 2 — Multi-source cursor-checkpointed API poll sync and entity high-water-mark ordering
+Step 3 — Transactional delivery worker, bounded exponential backoff, crash-safe lease recovery & inspectable Dead-Letter Queue
 
 ## Six-step trajectory
 

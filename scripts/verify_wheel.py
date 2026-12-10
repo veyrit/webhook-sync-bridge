@@ -14,7 +14,10 @@ import subprocess
 import sys
 import tempfile
 import venv
+from contextlib import contextmanager
 from email.parser import BytesParser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile
 
@@ -23,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STEM = "webhook_sync_bridge-1.0.0"
 INFO = STEM + ".dist-info/"
 FILENAME = STEM + "-py3-none-any.whl"
-MODULES = ("__init__", "__main__", "policy", "auth", "payload", "store", "cli")
+MODULES = ("__init__", "__main__", "policy", "auth", "payload", "store", "cli", "poll")
 PACKAGE_FILES = {"webhook_bridge/" + name + ".py" for name in MODULES}
 
 
@@ -149,6 +152,54 @@ def install(wheel, work, env):
     return [wrapper]
 
 
+def poll_header(secret, domain, *fields):
+    pieces = [domain, b"api", b"fetch", b"101", *fields]
+    framed = b"".join(struct.pack(">I", len(value)) + value for value in pieces)
+    return "t=101,kid=fetch,v1=" + hmac.digest(secret, framed, "sha256").hex()
+
+
+@contextmanager
+def upstream(secret, event):
+    """An HTTP peer with independent framing for both signed directions."""
+    requests = []
+    pages = {
+        "/updates": ("", "p:1", True, dict(event, idempotency_key="late", source_sequence=1)),
+        "/updates?cursor=p%3A1": ("p:1", "p:2", False, dict(event, idempotency_key="fresh", source_sequence=3)),
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            expected = poll_header(secret, b"webhook-bridge:v1:poll-req", self.path.encode("ascii"))
+            if (self.request_version != "HTTP/1.1" or self.path not in pages
+                    or not hmac.compare_digest(self.headers.get("X-Bridge-Signature", ""), expected)):
+                self.send_error(403)
+                return
+            cursor, following, more, item = pages[self.path]
+            raw = canonical({"events": [item], "has_more": more, "next_cursor": following}).encode("ascii")
+            signature = poll_header(secret, b"webhook-bridge:v1:poll-resp", cursor.encode("ascii"), raw)
+            requests.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("X-Source-Signature", signature)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/updates"
+        finally:
+            server.shutdown()
+            thread.join()
+    require(requests == list(pages), "signed cursor request sequence")
+
+
 def exercise(command, work, env, keys):
     work.mkdir(mode=0o700)
 
@@ -227,8 +278,31 @@ def exercise(command, work, env, keys):
             "686d6a42d4a5fb6c59b860216397aa1712a5b936f6cc00c07ba08938f99c710d",
             "fixture audit chain head")
     report_digest = hashlib.sha256(canonical(report).encode("ascii")).hexdigest()
-    require(report_digest == "1b7dbef1de59741b3af860c019d55a3b1e168a9a35a14adadea9df377abbb37b",
+    require(report_digest == "67fb57dc847ea3ccb6163e748db58f5a4644f7862414cb8e4fdd20ddff3819e5",
             "fixture canonical ledger report")
+    poll_secret = os.urandom(32)
+    policy["sources"].append(dict(policy["sources"][0], source_id="api", ordering_namespace="alpha",
+                                  poll={"max_page_bytes": 4096, "max_events_per_page": 4,
+                                        "max_pages_per_run": 2, "timeout_ms": 3000}))
+    (work / "policy").write_text(canonical(policy))
+    ring_path = work / "ring"
+    expanded_ring = json.loads(ring_path.read_text())
+    expanded_ring["sources"]["api"] = [{"key_id": "fetch", "status": "active",
+                                         "secret_hex": poll_secret.hex()}]
+    ring_path.write_text(canonical(expanded_ring))
+    with upstream(poll_secret, body) as url:
+        polled = cli("poll-sync", "--policy", "policy", "--db", "db", "--secrets-file", "ring",
+                     "--source", "api", "--endpoint-url", url, "--now-unix", "101")
+    report = cli("verify-ledger", "--db", "db", "--policy", "policy")
+    require(polled == {"admitted_pending": 1, "admitted_superseded": 1, "cursor_after": "p:2",
+                       "cursor_before": None, "duplicates_ignored": 0, "pages_committed": 2,
+                       "head_chain_sha256": report["head_chain_sha256"], "reason_code": "OK",
+                       "source_id": "api", "status": "ok", "truncated_by_page_limit": False},
+            "checkpointed poll receipt")
+    require(report["source_cursors"] == {"api": "p:2"} and report["pending_events"] == 3
+            and report["superseded_events"] == 1 and report["tracked_entities"] == 1
+            and report["audit_records"] == 7 and report["inbox_events"] == 4,
+            "shared namespace reconciliation after polling")
     return receipts
 
 
@@ -252,8 +326,8 @@ def main():
         installed_run = exercise(installed, work / "installed-run", env, keys)
         require(source_run == installed_run, "source and installed CLI receipts differ")
         wheel_digest = hashlib.sha256(wheel_data).hexdigest()
-        require(wheel_digest == "de3963f3ca742af54fb0fedebdc068dff515163ccc273374af5a61d5ee62c65d",
-                "Step 1 wheel digest")
+        require(wheel_digest == "5a145c1a7669f64faaa7b8d6cba50768c40f150d1074837dcc439ec68f8a91bd",
+                "Step 2 wheel digest")
         print("WHEEL PASS", wheel_digest)
 
 

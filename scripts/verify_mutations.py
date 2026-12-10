@@ -12,6 +12,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+ORDERING = "tests.test_ordering.OrderingTests.test_"
+POLL = "tests.test_poll.PollTests.test_"
 
 # Each case changes a single unique fragment and names its behavioral oracle.
 CASES = {
@@ -30,6 +32,10 @@ CASES = {
         ("concurrent_growth", "os.read(fd, limit + 1 - len(raw))", "os.read(fd, limit - len(raw))"),
         ("symlink", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK", "os.O_RDONLY | os.O_NONBLOCK"),
         ("canonical_policy_digest", 'sort_keys=True', 'sort_keys=False'),
+        ("namespace_default", '"ordering_namespace", self.source_id)', '"ordering_namespace", None)'),
+        ("namespace_explicit", "ordering_namespace=namespace", "ordering_namespace=source"),
+        ("namespace_invalid", "if not token(namespace):", "if False:"),
+        ("poll_limits", '"max_page_bytes": (1, 4_194_304)', '"max_page_bytes": (1, 4_194_305)'),
     ],
     "auth": [
         ("secret_file_bound", "65_536, private=True", "65_537, private=True"),
@@ -47,6 +53,11 @@ CASES = {
         ("skew_edges", "> source.max_skew_seconds:", ">= source.max_skew_seconds:"),
         ("header_timestamp_overflow", "or int(match[1]) > MAX_INT:", ":"),
         ("header_trailing_newline", "HEADER.fullmatch(header)", "HEADER.match(header)"),
+        ("poll_request_key_choice", "min(active)", "max(active)"),
+        ("poll_request_frame", 'b"webhook-bridge:v1:poll-req"', 'b"webhook-bridge:v1:sig"'),
+        ("poll_response_cursor_bound", '(request_cursor or "").encode("ascii")', 'b""'),
+        ("poll_response_frame", 'return _sign(ring, b"webhook-bridge:v1:poll-resp"',
+         'return _sign(ring, b"webhook-bridge:v1:poll-req"'),
     ],
     "payload": [
         ("canonical_digest", "dict(obj, source_id=source_spec.source_id)", "dict(obj)"),
@@ -75,6 +86,49 @@ CASES = {
         ("altered_inbox_data", 'if row["payload_sha256"] != _payload_digest(row):', "if False:"),
         ("replaced_duplicate_count", 'if row["duplicate_count"] != duplicates[key]:', "if False:"),
         ("missing_inbox_row", "if admitted:", "if False:"),
+        (ORDERING + "namespace_change_rejected_on_duplicate",
+         "if prior is not None and prior[0] != source_spec.ordering_namespace:", "if False:"),
+        (ORDERING + "equal_sequence_is_superseded",
+         "event.source_sequence > watermark[0]", "event.source_sequence >= watermark[0]"),
+        (ORDERING + "advancing_sequence_replaces_watermark",
+         "max_source_sequence = excluded.max_source_sequence,",
+         "max_source_sequence = entity_watermarks.max_source_sequence,"),
+        (ORDERING + "verify_changed_namespace_policy", "namespace != spec.ordering_namespace", "False"),
+        (ORDERING + "replay_mismatched_pending", 'row["delivery_state"] != "pending" or', "False or"),
+        (ORDERING + "replay_mismatched_superseded", 'row["delivery_state"] != "superseded" or', "False or"),
+        (ORDERING + "replay_admission_reason", 'or reason != "ACCEPTED"', "or False"),
+        (ORDERING + "watermark_timestamp_tampered", "if persisted != watermarks:", "if False:"),
+        (ORDERING + "cursor_invalid_token", "if not token(source) or not token(cursor, CURSOR_TOKEN):",
+         "if not token(source):"),
+        (ORDERING + "cursor_poll_disabled", "or policy.sources[source].poll is None", "or False"),
+        (ORDERING + "cursor_wrong_audit_source", "or tail[0] != source or", "or False or"),
+        (ORDERING + "cursor_missing", "if not last_poll.keys() <= cursors.keys():", "if False:"),
+        (ORDERING + "cursor_event_counts", '<= row["events_examined"] <= successes:', '<= row["events_examined"]:'),
+        (POLL + "concurrent_cursor", "stored_cursor != current_cursor or ", ""),
+        (ORDERING + "concurrent_checkpoint_reusing_opaque_cursor",
+         "and generation != expected_pages", "and False"),
+        (POLL + "hmac_before_json", "if auth.reason_code is not None:", "if False:"),
+        (ORDERING + "conflict_preflight_first_conflict",
+         'if existing is not None and existing["payload_sha256"] != event.payload_sha256:', "if False:"),
+    ],
+    "poll": [
+        ("endpoint_host", 'parts.hostname != "127.0.0.1"', "False"),
+        ("endpoint_scheme", 'parts.scheme != "http"', "False"),
+        ("endpoint_path", 'segment in {".", ".."}', 'segment == "."'),
+        ("redirect", "_NoRedirectHandler, handler", "handler"),
+        ("proxy_disabled", "ProxyHandler({})", "ProxyHandler()"),
+        ("header_deadline", "handler.arm(self.sock)", "pass"),
+        ("incomplete_body", "if response.length not in (None, 0):", "if False:"),
+        ("ambiguous_signature", "if len(signatures) == 1 else", "if signatures else"),
+        ("max_events", "len(events) > source_spec.poll.max_events_per_page",
+         "len(events) > source_spec.poll.max_events_per_page + 1"),
+        ("stagnation", "or cursor == current_cursor ", ""),
+        ("cycle", " or cursor in seen_cursors:", ":"),
+        ("page_duplicate", "!= len(envelopes):", "< 0:"),
+        ("framing", "type(more) is not bool", "False"),
+        ("truncation_and_resume", 'receipt["truncated_by_page_limit"] = True',
+         'receipt["truncated_by_page_limit"] = False'),
+        ("signed_request_cursor_encoding", 'quote(cursor, safe="")', 'quote(cursor, safe=":")'),
     ],
     "cli": [
         ("invalid_policy_abbreviation", "allow_abbrev=False", "allow_abbrev=True"),
@@ -120,7 +174,7 @@ def run_tests(tree, test):
 
 def clean_control(tree):
     result = run_tests(tree, "all")
-    if result["ran"] < 95 or any(result[key] for key in
+    if result["ran"] < 268 or any(result[key] for key in
                                  ("failures", "errors", "skipped", "unexpected", "expected")):
         raise RuntimeError(f"clean control failed: {result}")
     return result["ran"]
@@ -128,7 +182,7 @@ def clean_control(tree):
 
 def check_case(job):
     clean, module, test, before, after = job
-    test_id = f"tests.test_{module}.{module.title()}Tests.test_{test}"
+    test_id = test if test.startswith("tests.") else f"tests.test_{module}.{module.title()}Tests.test_{test}"
     with tempfile.TemporaryDirectory(dir=clean.parent, prefix="mutant-") as directory:
         tree = Path(directory)
         copy_tree(clean, tree)
@@ -162,7 +216,7 @@ def main():
             print(f"FAILED {test_id}: {failure}" if failure else f"KILLED {test_id}")
         after = clean_control(clean)
         killed = sum(failure is None for _, failure in results)
-        if killed != len(jobs) or len(jobs) < 42 or before != after:
+        if killed != len(jobs) or len(jobs) < 98 or before != after:
             raise SystemExit(f"Mutation verification failed ({killed}/{len(jobs)} kills)")
         print(f"MUTATIONS PASS {killed}/{len(jobs)}; clean controls passed before and after")
 

@@ -51,6 +51,93 @@ class AuthTests(unittest.TestCase):
         with self.assertRaises(auth.AuthConfigError):
             self.load()
 
+    def poll_oracle(self, domain, *parts):
+        key = self.ring["shop"]["k"].secret_bytes
+        fields = (b"webhook-bridge:v1:" + domain, b"shop", b"k", b"100", *parts)
+        framed = b"".join(len(field).to_bytes(4, "big") + field for field in fields)
+        return "t=100,kid=k,v1=" + hmac.digest(key, framed, "sha256").hex()
+
+    def poll_response(self, cursor=None):
+        return auth.sign_poll_response(self.ring, "shop", "k", 100, cursor, self.body)
+
+    def verify_response(self, header, cursor=None, now=100, raw=None):
+        return auth.verify_poll_response(self.policy, self.ring, "shop", header, cursor,
+                                         self.body if raw is None else raw, now)
+
+    def test_poll_request_frame(self):
+        path = "/page?cursor=a%3Ab"
+        kid, header = auth.sign_poll_request(self.ring, "shop", 100, path)
+        self.assertEqual(kid, "k")
+        self.assertEqual(header, self.poll_oracle(b"poll-req", path.encode("ascii")))
+        self.assertNotEqual(header, auth.sign_poll_request(self.ring, "shop", 100, "/page")[1])
+
+    def test_poll_request_key_choice(self):
+        self.doc["sources"]["shop"].extend([new_entry("a", "retiring"), new_entry("b")])
+        self.ring = self.load()
+        kid, _ = auth.sign_poll_request(self.ring, "shop", 100, "/events")
+        self.assertEqual(kid, "b")
+
+    def test_poll_request_needs_active(self):
+        for ring in ({}, {"shop": {"k": auth.KeyEntry("retiring", os.urandom(32))}}):
+            with self.assertRaises(auth.AuthConfigError):
+                auth.sign_poll_request(ring, "shop", 100, "/events")
+
+    def test_poll_response_frame(self):
+        for cursor in (None, "a:b", "A" * 256):
+            self.assertEqual(self.poll_response(cursor),
+                             self.poll_oracle(b"poll-resp", (cursor or "").encode(), self.body))
+
+    def test_poll_response_cursor_bound(self):
+        header = self.poll_response("start")
+        self.assertIsNone(self.verify_response(header, "start").reason_code)
+        for cursor in (None, "next", "START"):
+            self.assertEqual(self.verify_response(header, cursor).reason_code, "SIGNATURE_INVALID")
+
+    def test_poll_response_raw_bytes_bound(self):
+        self.assertEqual(self.verify_response(self.poll_response(), raw=self.body + b" ").reason_code,
+                         "SIGNATURE_INVALID")
+
+    def test_poll_protocol_domains(self):
+        header = self.poll_response()
+        self.assertEqual(self.verify(header=header).reason_code, "SIGNATURE_INVALID")
+        self.assertEqual(self.verify_response(self.header).reason_code, "SIGNATURE_INVALID")
+        _, request = auth.sign_poll_request(self.ring, "shop", 100, "/events")
+        self.assertEqual(self.verify_response(request, raw=b"/events").reason_code, "SIGNATURE_INVALID")
+
+    def test_retiring_poll_key(self):
+        header = self.poll_response()
+        self.doc["sources"]["shop"][0]["status"] = "retiring"
+        self.doc["sources"]["shop"].append(new_entry("next"))
+        self.ring = self.load()
+        self.assertIsNone(self.verify_response(header).reason_code)
+        with self.assertRaises(auth.AuthConfigError):
+            self.poll_response()
+
+    def test_poll_skew_and_mac_order(self):
+        header = self.poll_response("A")
+        for now in (70, 130):
+            self.assertIsNone(self.verify_response(header, "A", now).reason_code)
+        for now in (69, 131):
+            self.assertEqual(self.verify_response(header, "A", now).reason_code,
+                             "TIMESTAMP_OUT_OF_SKEW")
+            self.assertEqual(self.verify_response(header, "B", now).reason_code,
+                             "SIGNATURE_INVALID")
+
+    def test_poll_unknown_key_comparison(self):
+        header = self.poll_response().replace("kid=k", "kid=unknown")
+        with patch.object(hmac, "digest", wraps=hmac.digest) as digest:
+            with patch.object(hmac, "compare_digest", wraps=hmac.compare_digest) as compare:
+                result = self.verify_response(header)
+        self.assertEqual(result.reason_code, "UNKNOWN_KEY_ID")
+        self.assertEqual(digest.call_args.args[0], bytes([90]) * 32)
+        compare.assert_called_once()
+
+    def test_poll_header_grammar(self):
+        header = self.poll_response()
+        for malformed in (header + " ", header[:-1], header.replace("t=100", "t=0100"),
+                          header.upper(), header * 4, header.replace("100", str(2**63))):
+            self.assertEqual(self.verify_response(malformed).reason_code, "MALFORMED_SIGNATURE_HEADER")
+
     def test_private_modes(self):
         for mode in (0o400, 0o600):
             self.path.chmod(mode)
