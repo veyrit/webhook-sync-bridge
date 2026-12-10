@@ -4,11 +4,13 @@
 
 Step 1 was committed at `7bbdd63cfb8a10e1061aa580922837f9baceb7c9` with 190 unit tests and 58 assertion-killed mutations.
 
-## Step 2 Staged Candidate
+Step 2 was committed at `d10de8e22fe65bfc5f28dc45440254e9224c3c4a` with 268 unit tests and 98 assertion-killed mutations.
 
-Push and pull admissions share a monotonic watermark per ordering namespace and entity. A stale event remains available for idempotency tracking and audit as superseded. The loopback HTTP/1.1 poller signs requests, authenticates cursor-bound responses, and checkpoints each fully admitted page in a single inbox, watermark and audit transaction. The ledger verifier reconstructs ordering from the inbox and checks each source checkpoint against the audit history.
+## Step 3 Staged Candidate
 
-The candidate gate exercises 268 unit tests and 98 targeted mutations, including both clean controls. The wheel fixture compares the source and installed CLI on the five-attempt Step 1 audit head and a signed multi-page poll sharing its ordering namespace with webhook events.
+The delivery worker leases one event at a time, releases the SQLite write lock during the POST, and fences settlement with the recorded owner, attempt and token. Causal ordering spans all sources sharing the entity's ordering namespace. The worker schedules bounded retries, recovers expired leases and supports operator inspection and audited DLQ replay.
+
+The candidate gate exercises 327 tests and 140 targeted mutations with clean controls before and after mutation testing. The source and installed-wheel fixtures exercise backoff after two HTTP 503 responses, permanent HTTP 422 rejection, inspection, replay and successful delivery with the original idempotency key. Ledger verification replays the delivery chain and reconciles the inbox and DLQ with and without the policy.
 
 Independent read-only agy Auditor review is the next action for this candidate.
 
@@ -22,11 +24,13 @@ Independent read-only agy Auditor review is the next action for this candidate.
 - The local chain can be recomputed by an operator with write access. An independently retained head provides a comparison point.
 - Distinct sources can share a namespace when they use the same sequence domain. Changing the namespace of a populated source is a store error.
 - Each nonempty page must advance its cursor. An empty terminal page echoes the requested cursor. A denied later page preserves the earlier committed prefix.
-- Step 1 and Step 2 use different pre-release table definitions at user_version 1. Keep the original Step 1 store and initialize a fresh Step 2 database.
+- Each pre-release slice uses exact table definitions at user_version 1. Initialize a fresh Step 3 database and retain the originating verifier for older stores.
+- Recovery fences a stalled worker's settlement. The target handles duplicate POSTs using the stable idempotency key, including when a crash separates a remote effect from local settlement.
+- Delivery audit heads depend on fresh random lease tokens. Wheel verification independently checks the chain in each run and compares receipts using the originating audit sequence for each token and derived hash.
 
 ## Exact Next Atomic Step
 
-Step 3 — Transactional delivery worker, bounded exponential backoff, crash-safe lease recovery & inspectable Dead-Letter Queue
+Step 4 — 5,000+ event loopback HTTP & flaky-sink fault-injection stress oracle, repeatable benchmark, generated `docs/architecture.svg`, case-study `README.md`, `docs/CLAIMS.md` & release candidate bundle
 
 ## Six-step trajectory
 

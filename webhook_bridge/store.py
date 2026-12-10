@@ -10,6 +10,7 @@ import struct
 import threading
 from collections import Counter
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote_from_bytes
 
@@ -20,6 +21,19 @@ from .policy import MAX_INT, canonical, token
 
 class StoreError(ValueError):
     """Database admission, integrity or reconciliation failed."""
+
+
+class StaleLeaseError(StoreError):
+    """The claimed attempt no longer owns this event."""
+
+
+@dataclass(frozen=True)
+class ClaimedDelivery:
+    event_seq: int
+    attempt_number: int
+    lease_token: str
+    lease_expires_at_unix: int
+    envelope: dict
 
 
 SCHEMA = {
@@ -39,8 +53,19 @@ SCHEMA = {
         payload_sha256 TEXT NOT NULL, canonical_data_json TEXT NOT NULL,
         ingress_kind TEXT NOT NULL CHECK (ingress_kind IN ('webhook', 'poll')),
         ordering_namespace TEXT NOT NULL,
-        delivery_state TEXT NOT NULL CHECK (delivery_state IN ('pending', 'superseded')),
+        delivery_state TEXT NOT NULL CHECK (delivery_state IN (
+            'pending', 'in_flight', 'retry_scheduled', 'delivered', 'dead_lettered', 'superseded'
+        )),
         duplicate_count INTEGER NOT NULL DEFAULT 0 CHECK (duplicate_count >= 0),
+        attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+        next_attempt_at_unix INTEGER NOT NULL DEFAULT 0 CHECK (next_attempt_at_unix >= 0),
+        lease_owner TEXT NOT NULL DEFAULT '',
+        lease_token TEXT NOT NULL DEFAULT '',
+        lease_expires_at_unix INTEGER NOT NULL DEFAULT 0 CHECK (lease_expires_at_unix >= 0),
+        delivered_at_unix INTEGER NOT NULL DEFAULT 0 CHECK (delivered_at_unix >= 0),
+        last_error_code TEXT NOT NULL DEFAULT '',
+        last_http_status INTEGER NOT NULL DEFAULT 0 CHECK (last_http_status >= 0),
+        dlq_count INTEGER NOT NULL DEFAULT 0 CHECK (dlq_count >= 0),
         UNIQUE (source_id, idempotency_key)
     ) STRICT""",
     "entity_watermarks": """CREATE TABLE entity_watermarks (
@@ -57,6 +82,31 @@ SCHEMA = {
         updated_at_unix INTEGER NOT NULL CHECK (updated_at_unix >= 0),
         last_audit_seq INTEGER NOT NULL CHECK (last_audit_seq >= 1)
     ) STRICT""",
+    "dead_letter_queue": """CREATE TABLE dead_letter_queue (
+        event_seq INTEGER PRIMARY KEY,
+        dead_lettered_at_unix INTEGER NOT NULL CHECK (dead_lettered_at_unix >= 0),
+        attempt_count INTEGER NOT NULL CHECK (attempt_count >= 1),
+        terminal_reason_code TEXT NOT NULL CHECK (terminal_reason_code IN (
+            'MAX_ATTEMPTS_EXHAUSTED', 'PERMANENT_TARGET_REJECTION'
+        )),
+        last_error_code TEXT NOT NULL,
+        last_http_status INTEGER NOT NULL CHECK (last_http_status >= 0),
+        replay_generation INTEGER NOT NULL CHECK (replay_generation >= 1)
+    ) STRICT""",
+    "delivery_audit": """CREATE TABLE delivery_audit (
+        delivery_audit_seq INTEGER PRIMARY KEY,
+        recorded_at_unix INTEGER NOT NULL CHECK (recorded_at_unix >= 0),
+        event_seq INTEGER NOT NULL CHECK (event_seq >= 1),
+        transition TEXT NOT NULL CHECK (transition IN (
+            'leased', 'delivered', 'retry_scheduled', 'dead_lettered', 'lease_recovered', 'dlq_replayed'
+        )),
+        attempt_number INTEGER NOT NULL CHECK (attempt_number >= 0),
+        worker_id TEXT NOT NULL, lease_token TEXT NOT NULL, reason_code TEXT NOT NULL,
+        http_status INTEGER NOT NULL CHECK (http_status >= 0),
+        next_attempt_at_unix INTEGER NOT NULL CHECK (next_attempt_at_unix >= 0),
+        lease_expires_at_unix INTEGER NOT NULL CHECK (lease_expires_at_unix >= 0),
+        prev_chain_sha256 TEXT NOT NULL, chain_sha256 TEXT NOT NULL
+    ) STRICT""",
     "admission_audit": """CREATE TABLE admission_audit (
         audit_seq INTEGER PRIMARY KEY,
         recorded_at_unix INTEGER NOT NULL CHECK (recorded_at_unix >= 0),
@@ -71,6 +121,7 @@ SCHEMA = {
 }
 
 GENESIS = "0" * 64
+LEASE_TOKEN = re.compile(r"[0-9a-f]{32}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 REASONS = {
     "admitted": {"ACCEPTED", "SUPERSEDED_BY_NEWER_SEQUENCE"},
@@ -239,9 +290,9 @@ def _verify_schema(conn, policy):
     return bridge_id
 
 
-def _chain(fields):
+def _chain(fields, domain=b"webhook-bridge:v1:audit"):
     digest = hashlib.sha256()
-    for part in (b"webhook-bridge:v1:audit", *(str(x).encode("utf-8") for x in fields)):
+    for part in (domain, *(str(x).encode("utf-8") for x in fields)):
         digest.update(struct.pack(">I", len(part)))
         digest.update(part)
     return digest.hexdigest()
@@ -439,6 +490,244 @@ def _apply_page(conn, policy, ring, spec, cursor, seen, raw, sig, now):
     return result
 
 
+@contextmanager
+def _delivery_transaction(db, policy, *, readonly=False):
+    with _connection(db, readonly=readonly) as conn:
+        conn.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
+        _verify_schema(conn, policy)
+        yield conn
+        conn.execute("COMMIT")
+
+
+def _delivery_head(conn):
+    row = conn.execute(
+        "SELECT delivery_audit_seq, chain_sha256 FROM delivery_audit "
+        "ORDER BY delivery_audit_seq DESC LIMIT 1"
+    ).fetchone()
+    return (row[0], row[1]) if row else (0, GENESIS)
+
+
+def delivery_head(db, policy):
+    with _delivery_transaction(db, policy, readonly=True) as conn:
+        return _delivery_head(conn)[1]
+
+
+def _audit_delivery(conn, now, event_seq, transition, attempt, worker_id, lease_token,
+                    reason, status, next_at, expires):
+    last, previous = _delivery_head(conn)
+    fields = (last + 1, now, event_seq, transition, attempt, worker_id, lease_token,
+              reason, status, next_at, expires, previous)
+    digest = _chain(fields, domain=b"webhook-bridge:v1:delivery-audit")
+    conn.execute("INSERT INTO delivery_audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (*fields, digest))
+    return last + 1, digest
+
+
+def _worker_time(worker_id, now_unix):
+    if not token(worker_id):
+        raise StoreError("invalid worker ID")
+    _timestamp(now_unix)
+
+
+def _event_number(value):
+    if type(value) is not int or not 1 <= value <= MAX_INT:
+        raise StoreError("invalid event sequence")
+
+
+def claim_next_delivery(db, policy, worker_id, now_unix, seen_in_run=()):
+    _worker_time(worker_id, now_unix)
+    exclusion = ""
+    seen = tuple(seen_in_run)
+    if seen:
+        slots = ",".join("?" for _ in seen)
+        exclusion = f" AND e.event_seq NOT IN ({slots})"
+    with _delivery_transaction(db, policy) as conn:
+        row = conn.execute("""
+            SELECT e.* FROM inbox_events AS e
+            WHERE e.delivery_state IN ('pending', 'retry_scheduled') AND e.next_attempt_at_unix <= ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM inbox_events AS earlier
+                  WHERE earlier.ordering_namespace = e.ordering_namespace
+                    AND earlier.entity_type = e.entity_type AND earlier.entity_id = e.entity_id
+                    AND earlier.event_seq < e.event_seq
+                    AND earlier.delivery_state NOT IN ('delivered', 'superseded')
+              )""" + exclusion + " ORDER BY e.event_seq LIMIT 1", (now_unix, *seen)).fetchone()
+        if row is None:
+            return None
+        if row["attempt_count"] >= policy.delivery.max_attempts:
+            raise StoreError("eligible event exhausted its attempts")
+        event_seq = row["event_seq"]
+        attempt = row["attempt_count"] + 1
+        lease_token = os.urandom(16).hex()
+        expires = now_unix + policy.delivery.lease_seconds
+        _timestamp(expires)
+        if attempt < policy.delivery.max_attempts:
+            # A retry must be representable even if this lease needs crash recovery.
+            _timestamp(expires + policy.delivery.backoff_seconds(attempt))
+        envelope = {name: row[name] for name in (
+            "entity_id", "entity_type", "event_seq", "event_type", "idempotency_key", "ingress_kind",
+            "occurred_at_unix", "ordering_namespace", "payload_sha256", "source_id", "source_sequence",
+        )}
+        envelope.update(bridge_id=policy.bridge_id, data=json.loads(row["canonical_data_json"]))
+        conn.execute("""
+            UPDATE inbox_events SET delivery_state='in_flight', attempt_count=?, lease_owner=?,
+                lease_token=?, lease_expires_at_unix=? WHERE event_seq=?""",
+            (attempt, worker_id, lease_token, expires, event_seq))
+        _audit_delivery(conn, now_unix, event_seq, "leased", attempt, worker_id, lease_token,
+                        "LEASE_ACQUIRED", 0, row["next_attempt_at_unix"], expires)
+        return ClaimedDelivery(event_seq, attempt, lease_token, expires, envelope)
+
+
+def target_result(status):
+    if status in (200, 201, 202, 204):
+        return "delivered", ""
+    if status in (301, 302, 303, 307, 308):
+        return "permanent", "TARGET_REDIRECT_FORBIDDEN"
+    if status in (408, 425, 429):
+        return "retryable", f"TARGET_HTTP_{status}"
+    if 400 <= status <= 499:
+        return "permanent", "TARGET_HTTP_4XX"
+    if 500 <= status <= 599:
+        return "retryable", "TARGET_HTTP_5XX"
+    return "retryable", "TARGET_TRANSPORT_ERROR"
+
+
+def _validate_outcome(outcome, error_code, http_status):
+    if type(http_status) is not int:
+        raise StoreError("invalid target status")
+    if http_status == 0:
+        valid = outcome == "retryable" and error_code in ("TARGET_TIMEOUT", "TARGET_TRANSPORT_ERROR")
+    else:
+        valid = (outcome, error_code) == target_result(http_status) and error_code != "TARGET_TRANSPORT_ERROR"
+    if not valid:
+        raise StoreError("invalid delivery outcome")
+
+
+def _finish_attempt(conn, spec, row, worker_id, now, outcome, error, status):
+    """Settle or recover a fenced attempt and append evidence in the same transaction."""
+    seq = row["event_seq"]
+    attempt = row["attempt_count"]
+    next_at = delivered_at = 0
+    generation = row["dlq_count"]
+    if outcome == "delivered":
+        state = transition = "delivered"
+        reason = "DELIVERED_HTTP_2XX"
+        delivered_at = now
+    elif outcome != "permanent" and attempt < spec.max_attempts:
+        state = "retry_scheduled"
+        transition = "lease_recovered" if outcome == "expired" else state
+        reason = error
+        next_at = now + spec.backoff_seconds(attempt)
+        _timestamp(next_at)
+    else:
+        state = transition = "dead_lettered"
+        generation += 1
+        if outcome == "expired":
+            error = "LEASE_EXPIRED_MAX_ATTEMPTS"
+        reason = error
+        terminal = "PERMANENT_TARGET_REJECTION" if outcome == "permanent" else "MAX_ATTEMPTS_EXHAUSTED"
+        conn.execute("INSERT INTO dead_letter_queue VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (seq, now, attempt, terminal, error, status, generation))
+    conn.execute("""
+        UPDATE inbox_events SET delivery_state=?, next_attempt_at_unix=?, lease_owner='',
+            lease_token='', lease_expires_at_unix=0, delivered_at_unix=?, last_error_code=?,
+            last_http_status=?, dlq_count=? WHERE event_seq=?""",
+        (state, next_at, delivered_at, error, status, generation, seq))
+    _, head = _audit_delivery(conn, now, seq, transition, attempt, worker_id, row["lease_token"],
+                              reason, status, next_at, 0)
+    return {"state_after": state, "delivery_head_chain_sha256": head}
+
+
+def settle_delivery(db, policy, event_seq, worker_id, lease_token, attempt_number, now_unix,
+                    outcome, http_status, error_code=""):
+    _worker_time(worker_id, now_unix)
+    _event_number(event_seq)
+    with _delivery_transaction(db, policy) as conn:
+        row = conn.execute("""
+            SELECT event_seq, delivery_state, lease_token, lease_owner, attempt_count, dlq_count
+            FROM inbox_events WHERE event_seq=?""", (event_seq,)).fetchone()
+        if (row is None or row["delivery_state"] != "in_flight" or row["lease_token"] != lease_token
+                or row["lease_owner"] != worker_id or type(attempt_number) is not int
+                or row["attempt_count"] != attempt_number):
+            raise StaleLeaseError("delivery lease lost or expired")
+        _validate_outcome(outcome, error_code, http_status)
+        return _finish_attempt(conn, policy.delivery, row, worker_id, now_unix, outcome,
+                               error_code, http_status)
+
+
+def recover_expired_leases(db, policy, worker_id, now_unix):
+    _worker_time(worker_id, now_unix)
+    with _delivery_transaction(db, policy) as conn:
+        expired = conn.execute("""
+            SELECT event_seq, attempt_count, dlq_count, lease_token FROM inbox_events
+            WHERE delivery_state='in_flight' AND lease_expires_at_unix <= ?
+            ORDER BY event_seq""", (now_unix,)).fetchall()
+        retry = dead = 0
+        head = _delivery_head(conn)[1]
+        for row in expired:
+            result = _finish_attempt(conn, policy.delivery, row, worker_id, now_unix, "expired",
+                                     "LEASE_EXPIRED", 0)
+            head = result["delivery_head_chain_sha256"]
+            if result["state_after"] == "dead_lettered":
+                dead += 1
+            else:
+                retry += 1
+        return {"dead_lettered": dead, "delivery_head_chain_sha256": head,
+                "recovered_to_retry": retry, "worker_id": worker_id}
+
+
+_DLQ_JOIN = " FROM dead_letter_queue AS d JOIN inbox_events AS e ON e.event_seq=d.event_seq"
+
+
+def list_dlq(db, policy=None, source_id=None, limit=50):
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise StoreError("invalid DLQ result limit")
+    if source_id is not None and (not token(source_id) or (policy is not None and source_id not in policy.sources)):
+        raise StoreError("invalid DLQ source filter")
+    where, args = ("", ()) if source_id is None else (" WHERE e.source_id=?", (source_id,))
+    with _delivery_transaction(db, policy, readonly=True) as conn:
+        total = conn.execute("SELECT COUNT(*)" + _DLQ_JOIN + where, args).fetchone()[0]
+        items = conn.execute("""
+            SELECT d.*, e.entity_id, e.entity_type, e.event_type, e.idempotency_key,
+                e.source_id, e.source_sequence""" + _DLQ_JOIN + where + " ORDER BY d.event_seq LIMIT ?",
+            (*args, limit))
+        return {"items": [dict(row) for row in items], "total_dlq_events": total,
+                "truncated": total > limit}
+
+
+def inspect_dlq(db, event_seq, policy=None):
+    _event_number(event_seq)
+    with _delivery_transaction(db, policy, readonly=True) as conn:
+        row = conn.execute("SELECT e.*, d.*" + _DLQ_JOIN + " WHERE d.event_seq=?", (event_seq,)).fetchone()
+        if row is None:
+            raise StoreError("event is not in dead_letter_queue")
+        item = dict(row)
+        item["data"] = json.loads(item.pop("canonical_data_json"))
+        history = conn.execute("SELECT * FROM delivery_audit WHERE event_seq=? ORDER BY delivery_audit_seq",
+                               (event_seq,))
+        item["delivery_history"] = [dict(record) for record in history]
+        return item
+
+
+def replay_dlq(db, policy, event_seq, worker_id, now_unix):
+    _worker_time(worker_id, now_unix)
+    _event_number(event_seq)
+    with _delivery_transaction(db, policy) as conn:
+        row = conn.execute("SELECT e.dlq_count" + _DLQ_JOIN +
+                           " WHERE d.event_seq=? AND e.delivery_state='dead_lettered'", (event_seq,)).fetchone()
+        if row is None:
+            raise StoreError("event is not in dead_letter_queue")
+        conn.execute("DELETE FROM dead_letter_queue WHERE event_seq=?", (event_seq,))
+        conn.execute("""
+            UPDATE inbox_events SET delivery_state='pending', attempt_count=0, next_attempt_at_unix=?,
+                lease_owner='', lease_token='', lease_expires_at_unix=0, last_error_code='', last_http_status=0
+            WHERE event_seq=?""", (now_unix, event_seq))
+        audit_seq, head = _audit_delivery(conn, now_unix, event_seq, "dlq_replayed", 0, worker_id, "",
+                                          "DLQ_MANUAL_REPLAY", 0, now_unix, 0)
+        return {"delivery_audit_seq": audit_seq, "delivery_head_chain_sha256": head,
+                "dlq_count": row["dlq_count"], "event_seq": event_seq, "state_after": "pending"}
+
+
 def _read_history(conn):
     decisions = dict.fromkeys(REASONS, 0)
     admitted = {}
@@ -506,9 +795,16 @@ def _replay_inbox(conn, policy, admitted, duplicates):
     last_poll = {}
     poll_admissions = Counter()
     previous_seq = previous_admission = 0
-    events = pending = 0
-    for row in conn.execute("SELECT * FROM inbox_events ORDER BY event_seq"):
-        events += 1
+    deliveries = {}
+    # Project each event onto its state at admission for ordering replay. The
+    # delivery pass separately reads and compares all ten current state fields.
+    for row in conn.execute("""
+            SELECT event_seq, source_id, idempotency_key, key_id, admitted_at_unix,
+                   payload_sha256, duplicate_count, ingress_kind, ordering_namespace,
+                   entity_type, entity_id, event_type, occurred_at_unix, source_sequence,
+                   canonical_data_json,
+                   CASE WHEN delivery_state='superseded' THEN 'superseded' ELSE 'pending' END AS delivery_state
+            FROM inbox_events ORDER BY event_seq"""):
         source = row["source_id"]
         seq = row["event_seq"]
         key = (source, row["idempotency_key"])
@@ -534,13 +830,14 @@ def _replay_inbox(conn, policy, admitted, duplicates):
 
         entity = (namespace, row["entity_type"], row["entity_id"])
         source_seq = row["source_sequence"]
-        if entity not in watermarks or source_seq > watermarks[entity][0]:
+        prior = watermarks.get(entity)
+        if prior is None or source_seq > prior[0]:
             if row["delivery_state"] != "pending" or reason != "ACCEPTED":
                 raise StoreError("inconsistent advancing event")
             watermarks[entity] = (source_seq, seq, row["admitted_at_unix"])
-            pending += 1
         elif row["delivery_state"] != "superseded" or reason != "SUPERSEDED_BY_NEWER_SEQUENCE":
             raise StoreError("inconsistent superseded event")
+        deliveries[seq] = _DeliveryState(row["delivery_state"], prior[1] if prior is not None else None)
 
         if row["ingress_kind"] == "poll":
             last_poll[source] = admission_seq
@@ -550,7 +847,7 @@ def _replay_inbox(conn, policy, admitted, duplicates):
     persisted = {tuple(row[:3]): tuple(row[3:]) for row in conn.execute("SELECT * FROM entity_watermarks")}
     if persisted != watermarks:
         raise StoreError("entity watermarks do not match inbox")
-    return events, pending, len(watermarks), last_poll, poll_admissions
+    return deliveries, len(watermarks), last_poll, poll_admissions
 
 
 def _verify_cursors(conn, policy, count, last_poll, poll_admissions):
@@ -582,6 +879,156 @@ def _verify_cursors(conn, policy, count, last_poll, poll_admissions):
     return cursors
 
 
+_DELIVERY_COLUMNS = (
+    "delivery_state", "attempt_count", "next_attempt_at_unix", "lease_owner", "lease_token",
+    "lease_expires_at_unix", "delivered_at_unix", "last_error_code", "last_http_status", "dlq_count",
+)
+_DELIVERY_STATES = ("pending", "in_flight", "retry_scheduled", "delivered", "dead_lettered", "superseded")
+
+
+@dataclass
+class _DeliveryState:
+    delivery_state: str
+    predecessor: int | None
+    attempt_count: int = 0
+    next_attempt_at_unix: int = 0
+    lease_owner: str = ""
+    lease_token: str = ""
+    lease_expires_at_unix: int = 0
+    delivered_at_unix: int = 0
+    last_error_code: str = ""
+    last_http_status: int = 0
+    dlq_count: int = 0
+
+
+def _replay_claim(row, event, states, spec):
+    now = row["recorded_at_unix"]
+    attempt = row["attempt_number"]
+    expires = row["lease_expires_at_unix"]
+    if event.delivery_state not in ("pending", "retry_scheduled") or now < event.next_attempt_at_unix:
+        raise StoreError("event was ineligible for lease")
+    # The immediate advancing predecessor can only reach delivered after its own
+    # predecessor, and delivered is terminal. This checks the full entity order.
+    if event.predecessor is not None and states[event.predecessor].delivery_state != "delivered":
+        raise StoreError("lease bypassed an earlier event for this entity")
+    if (attempt != event.attempt_count + 1 or attempt > (spec.max_attempts if spec else 20)
+            or not token(row["lease_token"], LEASE_TOKEN)
+            or row["next_attempt_at_unix"] != event.next_attempt_at_unix
+            or row["reason_code"] != "LEASE_ACQUIRED" or row["http_status"] != 0):
+        raise StoreError("invalid lease acquisition")
+    duration = expires - now
+    if not 1 <= duration <= 3600 or (spec is not None and duration != spec.lease_seconds):
+        raise StoreError("invalid lease duration")
+    event.delivery_state = "in_flight"
+    event.attempt_count = attempt
+    event.lease_owner = row["worker_id"]
+    event.lease_token = row["lease_token"]
+    event.lease_expires_at_unix = expires
+
+
+def _replay_settlement(row, event, active_dlq, spec):
+    transition = row["transition"]
+    reason = row["reason_code"]
+    status = row["http_status"]
+    now = row["recorded_at_unix"]
+    next_at = row["next_attempt_at_unix"]
+    if (event.delivery_state != "in_flight" or row["attempt_number"] != event.attempt_count
+            or event.lease_token != row["lease_token"] or row["lease_expires_at_unix"] != 0):
+        raise StoreError("settlement does not match an outstanding lease")
+    recovered = transition == "lease_recovered" or reason == "LEASE_EXPIRED_MAX_ATTEMPTS"
+    if recovered:
+        if now < event.lease_expires_at_unix or status != 0:
+            raise StoreError("invalid expired lease recovery")
+        recovery_reason = {"dead_lettered": "LEASE_EXPIRED_MAX_ATTEMPTS", "lease_recovered": "LEASE_EXPIRED"}
+        if recovery_reason.get(transition) != reason:
+            raise StoreError("invalid recovery reason")
+    elif event.lease_owner != row["worker_id"]:
+        raise StoreError("settlement worker does not own lease")
+
+    if transition == "delivered":
+        if reason != "DELIVERED_HTTP_2XX" or next_at != 0:
+            raise StoreError("invalid delivered transition")
+        _validate_outcome("delivered", "", status)
+        event.delivery_state = "delivered"
+        event.delivered_at_unix = now
+    elif transition in ("retry_scheduled", "lease_recovered"):
+        if not recovered:
+            _validate_outcome("retryable", reason, status)
+        wait = next_at - now
+        maximum_wait = min(86400, 3600 << (event.attempt_count - 1))
+        if (event.attempt_count >= (spec.max_attempts if spec else 20) or not 1 <= wait <= maximum_wait
+                or (spec is not None and wait != spec.backoff_seconds(event.attempt_count))):
+            raise StoreError("invalid retry schedule")
+        event.delivery_state = "retry_scheduled"
+    elif transition == "dead_lettered":
+        permanent = reason in ("TARGET_HTTP_4XX", "TARGET_REDIRECT_FORBIDDEN")
+        if not recovered:
+            _validate_outcome("permanent" if permanent else "retryable", reason, status)
+        if next_at != 0 or (not permanent and spec is not None and event.attempt_count != spec.max_attempts):
+            raise StoreError("invalid dead-letter transition")
+        event.delivery_state = "dead_lettered"
+        event.dlq_count += 1
+        terminal = "PERMANENT_TARGET_REJECTION" if permanent else "MAX_ATTEMPTS_EXHAUSTED"
+        active_dlq[row["event_seq"]] = (now, event.attempt_count, terminal, reason, status, event.dlq_count)
+    else:
+        raise StoreError("unknown delivery transition")
+
+    event.lease_owner = event.lease_token = ""
+    event.lease_expires_at_unix = 0
+    event.next_attempt_at_unix = next_at
+    event.last_error_code = "" if transition == "delivered" else reason
+    event.last_http_status = status
+
+
+def _replay_manual_replay(row, event, active_dlq):
+    if (event.delivery_state != "dead_lettered" or row["attempt_number"] != 0
+            or row["lease_token"] != "" or row["reason_code"] != "DLQ_MANUAL_REPLAY"
+            or row["http_status"] != 0 or row["lease_expires_at_unix"] != 0
+            or row["next_attempt_at_unix"] != row["recorded_at_unix"]):
+        raise StoreError("invalid manual DLQ replay")
+    del active_dlq[row["event_seq"]]
+    event.delivery_state = "pending"
+    event.attempt_count = 0
+    event.next_attempt_at_unix = row["next_attempt_at_unix"]
+    event.last_http_status = 0
+    event.last_error_code = ""
+
+
+def _verify_delivery_history(conn, policy, states):
+    previous = GENESIS
+    records = 0
+    active_dlq = {}
+    spec = policy.delivery if policy is not None else None
+    for records, row in enumerate(conn.execute(
+            "SELECT * FROM delivery_audit ORDER BY delivery_audit_seq"), start=1):
+        if (row["delivery_audit_seq"] != records or row["prev_chain_sha256"] != previous
+                or row["chain_sha256"] != _chain(tuple(row)[:-1], domain=b"webhook-bridge:v1:delivery-audit")):
+            raise StoreError("broken delivery audit chain")
+        previous = row["chain_sha256"]
+        event = states.get(row["event_seq"])
+        if event is None or not token(row["worker_id"]):
+            raise StoreError("invalid delivery audit event or worker")
+        if row["transition"] == "leased":
+            _replay_claim(row, event, states, spec)
+        elif row["transition"] == "dlq_replayed":
+            _replay_manual_replay(row, event, active_dlq)
+        else:
+            _replay_settlement(row, event, active_dlq, spec)
+
+    counts = dict.fromkeys(_DELIVERY_STATES, 0)
+    columns = ", ".join(_DELIVERY_COLUMNS)
+    for row in conn.execute(f"SELECT event_seq, {columns} FROM inbox_events"):
+        event = states[row["event_seq"]]
+        if tuple(row)[1:] != tuple(getattr(event, field) for field in _DELIVERY_COLUMNS):
+            raise StoreError("inbox delivery fields do not match delivery history")
+        counts[event.delivery_state] += 1
+    stored_dlq = {row[0]: tuple(row)[1:] for row in conn.execute("SELECT * FROM dead_letter_queue")}
+    if stored_dlq != active_dlq:
+        raise StoreError("dead-letter queue does not match delivery history")
+    return {"delivery_audit_records": records, "delivery_head_chain_sha256": previous,
+            "delivery_states": counts, "dlq_events": len(active_dlq)}
+
+
 def verify_ledger(db, policy=None):
     with _connection(db, readonly=True) as conn:
         conn.execute("BEGIN")
@@ -589,9 +1036,12 @@ def verify_ledger(db, policy=None):
         if [r[0] for r in conn.execute("PRAGMA quick_check")] != ["ok"]:
             raise StoreError("database quick_check failed")
         decisions, admitted, duplicates, head, count = _read_history(conn)
-        events, pending, entities, last_poll, poll_admissions = _replay_inbox(conn, policy, admitted, duplicates)
+        deliveries, entities, last_poll, poll_admissions = _replay_inbox(conn, policy, admitted, duplicates)
         cursors = _verify_cursors(conn, policy, count, last_poll, poll_admissions)
+        delivery = _verify_delivery_history(conn, policy, deliveries)
     return {"audit_records": count, "bridge_id": bridge_id, "decisions": decisions,
             "duplicate_replays": decisions["duplicate_ignored"], "head_chain_sha256": head,
-            "inbox_events": events, "schema_version": 1, "pending_events": pending,
-            "superseded_events": events - pending, "tracked_entities": entities, "source_cursors": cursors}
+            "inbox_events": len(deliveries), "schema_version": 1,
+            "pending_events": delivery["delivery_states"]["pending"],
+            "superseded_events": delivery["delivery_states"]["superseded"], "tracked_entities": entities,
+            "source_cursors": cursors, **delivery}

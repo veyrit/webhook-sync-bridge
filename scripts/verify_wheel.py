@@ -8,13 +8,15 @@ import hmac
 import io
 import json
 import os
+import re
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
 import venv
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
@@ -26,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STEM = "webhook_sync_bridge-1.0.0"
 INFO = STEM + ".dist-info/"
 FILENAME = STEM + "-py3-none-any.whl"
-MODULES = ("__init__", "__main__", "policy", "auth", "payload", "store", "cli", "poll")
+MODULES = ("__init__", "__main__", "policy", "auth", "payload", "store", "cli", "poll", "delivery")
 PACKAGE_FILES = {"webhook_bridge/" + name + ".py" for name in MODULES}
 
 
@@ -200,6 +202,129 @@ def upstream(secret, event):
     require(requests == list(pages), "signed cursor request sequence")
 
 
+@contextmanager
+def target_sink():
+    responses = [503, 503, 422, 200, 200, 200]
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append((self.request_version, self.path, self.headers, body))
+            index = len(requests) - 1
+            self.send_response(responses[index] if index < len(responses) else 500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/receive"
+        finally:
+            server.shutdown()
+            thread.join()
+    require(len(requests) == len(responses), "delivery request count")
+    tokens = set()
+    delivered_bodies = {}
+    for request, seq, attempt in zip(requests, (1, 1, 1, 1, 2, 4), (1, 2, 3, 1, 1, 1), strict=True):
+        version, path, headers, raw = request
+        event = json.loads(raw)
+        require(version == "HTTP/1.1" and path == "/receive" and raw == canonical(event).encode("ascii"),
+                "outbound JSON framing")
+        extra = {"bridge_id", "event_seq", "ingress_kind", "ordering_namespace", "payload_sha256"}
+        fields = {"data", "entity_id", "entity_type", "event_type", "idempotency_key",
+                  "occurred_at_unix", "source_id", "source_sequence"}
+        require(event.keys() == fields | extra and event["bridge_id"] == "wheel"
+                and event["event_seq"] == seq and event["ordering_namespace"] == "alpha"
+                and event["ingress_kind"] == ("poll" if seq == 4 else "webhook"),
+                "outbound event identity")
+        digest = hashlib.sha256(canonical({k: event[k] for k in fields}).encode("ascii")).hexdigest()
+        require(event["payload_sha256"] == digest and headers["Idempotency-Key"] == f"wheel:{seq}:{digest}"
+                and headers["Content-Type"] == "application/json; charset=utf-8"
+                and headers["X-Bridge-Attempt"] == str(attempt), "outbound delivery headers")
+        require(delivered_bodies.setdefault(seq, raw) == raw, "stable envelope on retry and replay")
+        token = headers["X-Bridge-Lease-Token"]
+        require(re.fullmatch("[0-9a-f]{32}", token) and token not in tokens, "delivery fence")
+        tokens.add(token)
+
+
+def exercise_delivery(cli):
+    args = ("--db", "db", "--policy", "policy")
+    with target_sink() as url:
+        def batch(now, rc=0):
+            return cli("deliver-batch", *args, "--target-url", url, "--worker-id", "sender",
+                       "--now-unix", str(now), rc=rc)
+
+        require(batch(200, 3)["retry_scheduled"] == 1 and batch(201)["attempted"] == 0, "first backoff")
+        require(batch(202, 3)["retry_scheduled"] == 1 and batch(205)["attempted"] == 0, "second backoff")
+        terminal = batch(206, 3)
+        require(terminal["dead_lettered"] == 1 and batch(207)["attempted"] == 0, "DLQ blocks successor")
+        listing = cli("dlq-list", "--db", "db", "--source", "alpha")
+        require(listing["total_dlq_events"] == 1 and len(listing["items"]) == 1
+                and "data" not in listing["items"][0] and not listing["truncated"], "DLQ summary")
+        item = cli("dlq-inspect", *args, "--event-seq", "1")
+        history = item["delivery_history"]
+        require(item["data"] == {"value": "2.30"} and item["last_http_status"] == 422
+                and item["terminal_reason_code"] == "PERMANENT_TARGET_REJECTION"
+                and [r["transition"] for r in history] == ["leased", "retry_scheduled", "leased",
+                                                          "retry_scheduled", "leased", "dead_lettered"]
+                and [r["next_attempt_at_unix"] for r in history] == [0, 202, 202, 206, 206, 0]
+                and history[-1]["chain_sha256"] == terminal["delivery_head_chain_sha256"], "DLQ inspection")
+        replay = cli("dlq-replay", *args, "--worker-id", "operator", "--now-unix", "208", "--event-seq", "1")
+        require(replay["state_after"] == "pending" and replay["dlq_count"] == 1, "manual replay")
+        sent = batch(208)
+        require(sent["delivered"] == sent["attempted"] == 3, "replay and ordered successors")
+    recovered = cli("recover-leases", *args, "--worker-id", "recovery", "--now-unix", "209")
+    require(recovered["recovered_to_retry"] == recovered["dead_lettered"] == 0, "recovery control")
+    report = cli("verify-ledger", *args)
+    require(report == cli("verify-ledger", "--db", "db"), "policy-free delivery replay")
+    require(report["delivery_audit_records"] == 13 and report["delivery_states"]["delivered"] == 3
+            and report["superseded_events"] == 1 and report["dlq_events"] == 0
+            and report["delivery_head_chain_sha256"] == sent["delivery_head_chain_sha256"],
+            "delivered ledger reconciliation")
+
+
+def comparable_receipts(receipts, db):
+    # Lease tokens differ between runs. Verify the real chain, then identify each
+    # token and derived hash by its originating transition for the parity check.
+    heads = {"0" * 64: 0}
+    tokens = {"": 0}
+    previous = "0" * 64
+    uri = db.as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        for index, row in enumerate(conn.execute("SELECT * FROM delivery_audit ORDER BY delivery_audit_seq"), 1):
+            fields = [b"webhook-bridge:v1:delivery-audit"] + [str(v).encode("ascii") for v in row[:-1]]
+            framed = b"".join(len(f).to_bytes(4, "big") + f for f in fields)
+            require(row[0] == index and row[-2] == previous and hashlib.sha256(framed).hexdigest() == row[-1],
+                    "independent delivery chain")
+            previous = row[-1]
+            heads[previous] = index
+            if row[3] == "leased":
+                require(re.fullmatch("[0-9a-f]{32}", row[6]) and row[6] not in tokens, "new lease token")
+                tokens[row[6]] = index
+
+    def normalize(value, name=None):
+        if isinstance(value, list):
+            return [normalize(item) for item in value]
+        if isinstance(value, dict):
+            return {key: normalize(item, key) for key, item in value.items()}
+        if name == "lease_token":
+            return tokens[value]
+        if name == "delivery_head_chain_sha256":
+            return heads[value]
+        if name in ("prev_chain_sha256", "chain_sha256") and value in heads:
+            return heads[value]
+        return value
+
+    return normalize(receipts)
+
+
 def exercise(command, work, env, keys):
     work.mkdir(mode=0o700)
 
@@ -278,7 +403,7 @@ def exercise(command, work, env, keys):
             "686d6a42d4a5fb6c59b860216397aa1712a5b936f6cc00c07ba08938f99c710d",
             "fixture audit chain head")
     report_digest = hashlib.sha256(canonical(report).encode("ascii")).hexdigest()
-    require(report_digest == "67fb57dc847ea3ccb6163e748db58f5a4644f7862414cb8e4fdd20ddff3819e5",
+    require(report_digest == "0bb01683f8a82114ca4642d0cf0225d28e4ccd102900278db94d647ba1e09587",
             "fixture canonical ledger report")
     poll_secret = os.urandom(32)
     policy["sources"].append(dict(policy["sources"][0], source_id="api", ordering_namespace="alpha",
@@ -303,7 +428,8 @@ def exercise(command, work, env, keys):
             and report["superseded_events"] == 1 and report["tracked_entities"] == 1
             and report["audit_records"] == 7 and report["inbox_events"] == 4,
             "shared namespace reconciliation after polling")
-    return receipts
+    exercise_delivery(cli)
+    return comparable_receipts(receipts, work / "db")
 
 
 def main():
@@ -326,8 +452,8 @@ def main():
         installed_run = exercise(installed, work / "installed-run", env, keys)
         require(source_run == installed_run, "source and installed CLI receipts differ")
         wheel_digest = hashlib.sha256(wheel_data).hexdigest()
-        require(wheel_digest == "5a145c1a7669f64faaa7b8d6cba50768c40f150d1074837dcc439ec68f8a91bd",
-                "Step 2 wheel digest")
+        require(wheel_digest == "a380fbb4f98fc6119baf4c3d33d6b677408ec17c28cb5226d268acf1da507fb7",
+                "Step 3 wheel digest")
         print("WHEEL PASS", wheel_digest)
 
 

@@ -228,6 +228,51 @@ class CliTests(unittest.TestCase):
         with patch.object(cli.poll, "fetch_page", side_effect=AssertionError("network reached")):
             self.poll(rc=2)
 
+    def batch(self, *extra, rc=0):
+        return self.invoke("deliver-batch", "--db", self.db, "--policy", self.policy,
+                           "--target-url", "http://127.0.0.1:1/items", "--worker-id", "sender",
+                           "--now-unix", 115, *extra, rc=rc)
+
+    def test_empty_delivery_commands(self):
+        self.init()
+        result = self.batch()
+        self.assertEqual(result, {"attempted": 0, "dead_lettered": 0, "delivered": 0,
+                                  "delivery_head_chain_sha256": "0" * 64, "retry_scheduled": 0,
+                                  "stale_leases_lost": 0, "worker_id": "sender"})
+        self.assertEqual(self.invoke("dlq-list", "--db", self.db),
+                         {"items": [], "total_dlq_events": 0, "truncated": False})
+        recovered = self.invoke("recover-leases", "--db", self.db, "--policy", self.policy,
+                                "--worker-id", "recovery", "--now-unix", 115)
+        self.assertEqual(recovered["recovered_to_retry"], 0)
+        self.assertEqual(recovered["delivery_head_chain_sha256"], result["delivery_head_chain_sha256"])
+
+    def test_delivery_rejection_exits(self):
+        result = {"attempted": 1, "dead_lettered": 0, "delivered": 0, "retry_scheduled": 0,
+                  "stale_leases_lost": 0, "worker_id": "sender", "delivery_head_chain_sha256": "0" * 64}
+        for failure in ("dead_lettered", "retry_scheduled", "stale_leases_lost"):
+            with self.subTest(failure=failure), patch.object(
+                    cli.delivery, "deliver_batch", return_value=dict(result, **{failure: 1})):
+                self.assertEqual(self.batch(rc=3)[failure], 1)
+
+    def test_delivery_invalid_options_leave_inbox_untouched(self):
+        self.init()
+        self.ingest(self.sign()["header"])
+        for arguments in (("--max-events", "0"), ("--max-events", "51"), ("--worker-id", "Bad"),
+                          ("--target-url", "https://127.0.0.1:1/items"), ("--now-unix", "-1")):
+            with self.subTest(arguments=arguments):
+                self.batch(*arguments, rc=2)
+        ledger = self.invoke("verify-ledger", "--db", self.db)
+        self.assertEqual((ledger["pending_events"], ledger["delivery_audit_records"]), (1, 0))
+
+    def test_dlq_invalid_commands(self):
+        self.init()
+        self.invoke("dlq-list", "--db", self.db, "--limit", 501, rc=2)
+        self.invoke("dlq-list", "--db", self.db, "--policy", self.policy, "--source", "absent", rc=2)
+        self.invoke("dlq-inspect", "--db", self.db, "--event-seq", 1, rc=2)
+        self.invoke("dlq-replay", "--db", self.db, "--policy", self.policy, "--event-seq", 1,
+                    "--worker-id", "operator", "--now-unix", 100, rc=2)
+        self.invoke("dlq-inspect", "--db", self.db, "--event-seq", 2**63, rc=2)
+
     def test_parallel_process_retries(self):
         self.init()
         header = self.sign()["header"]

@@ -6,7 +6,7 @@ import sqlite3
 import sys
 import time
 
-from . import auth, poll, store
+from . import auth, delivery, poll, store
 from .policy import MAX_INT, canonical, load_policy, read_regular
 
 
@@ -34,9 +34,16 @@ def parser():
     ingest = commands.add_parser("ingest-webhook")
     verify = commands.add_parser("verify-ledger")
     sync = commands.add_parser("poll-sync")
-    for command in (validate, init, ingest, verify, sync):
-        command.add_argument("--policy", required=command is not verify)
-    for command in (init, ingest, verify, sync):
+    deliver = commands.add_parser("deliver-batch")
+    recover = commands.add_parser("recover-leases")
+    listing = commands.add_parser("dlq-list")
+    inspect = commands.add_parser("dlq-inspect")
+    replay = commands.add_parser("dlq-replay")
+    for command in (validate, init, ingest, sync, deliver, recover, replay):
+        command.add_argument("--policy", required=True)
+    for command in (verify, listing, inspect):
+        command.add_argument("--policy")
+    for command in (init, ingest, verify, sync, deliver, recover, listing, inspect, replay):
         command.add_argument("--db", required=True)
     for command in (sign, ingest, sync):
         command.add_argument("--secrets-file", required=True)
@@ -48,7 +55,15 @@ def parser():
     sign.add_argument("--key-id", required=True)
     sign.add_argument("--timestamp", type=unix_time, required=True)
     ingest.add_argument("--signature", required=True)
-    for command in (ingest, sync):
+    deliver.add_argument("--target-url", required=True)
+    deliver.add_argument("--max-events", type=int)
+    listing.add_argument("--source")
+    listing.add_argument("--limit", type=int, default=50)
+    for command in (inspect, replay):
+        command.add_argument("--event-seq", type=int, required=True)
+    for command in (deliver, recover, replay):
+        command.add_argument("--worker-id", required=True)
+    for command in (ingest, sync, deliver, recover, replay):
         command.add_argument("--now-unix", required=True, type=unix_time)
     return root
 
@@ -62,6 +77,19 @@ def execute(args):
                 "timestamp": args.timestamp, "raw_body_sha256": hashlib.sha256(body).hexdigest()}, 0
 
     policy = load_policy(args.policy) if args.policy is not None else None
+    if args.command == "deliver-batch":
+        receipt = delivery.deliver_batch(args.db, policy, args.target_url, args.worker_id,
+                                         args.now_unix, args.max_events)
+        failed = any(receipt[key] for key in ("retry_scheduled", "dead_lettered", "stale_leases_lost"))
+        return receipt, 3 if failed else 0
+    if args.command == "recover-leases":
+        return store.recover_expired_leases(args.db, policy, args.worker_id, args.now_unix), 0
+    if args.command == "dlq-list":
+        return store.list_dlq(args.db, policy, args.source, args.limit), 0
+    if args.command == "dlq-inspect":
+        return store.inspect_dlq(args.db, args.event_seq, policy), 0
+    if args.command == "dlq-replay":
+        return store.replay_dlq(args.db, policy, args.event_seq, args.worker_id, args.now_unix), 0
     if args.command == "verify-ledger":
         return store.verify_ledger(args.db, policy), 0
     if args.command == "validate-policy":

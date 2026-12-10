@@ -16,15 +16,27 @@ A source opts into polling through its policy. Run `webhook-bridge poll-sync --p
 
 The poller fetches outside the database transaction. Under `BEGIN IMMEDIATE` it checks the expected cursor and committed page count, authenticates the page, validates every envelope and checks for conflicts. Inbox rows, watermarks, audit entries and the next cursor then commit together. A page denial commits one audit record. An empty terminal page preserves its checkpoint. Retrying a truncated or interrupted run starts at its last committed cursor. Simultaneous pollers that fetched from an outdated cursor receive a store error.
 
+## Delivery and recovery
+
+The optional root `delivery` policy sets attempt, delay, lease, batch and HTTP timeout limits. Its defaults allow five attempts, a two-second base delay capped at 300 seconds, a 30-second lease, a 50-event batch and a 5000 ms target timeout. The policy digest covers the submitted JSON.
+
+`deliver-batch` claims the earliest eligible event under `BEGIN IMMEDIATE`, commits, POSTs its canonical envelope to the configured loopback target, then settles in a new transaction. A retry, outstanding lease or active dead letter blocks later advancing events for that entity. Unrelated entities can proceed. Superseded events never receive a lease.
+
+A crash after a target applies the POST can cause a second POST. The target must persist the stable `Idempotency-Key` together with its effect to make retries idempotent. Local settlement checks the owner, attempt number and lease token. A worker that loses its lease stops its batch. The audit and DLQ retain classified errors and HTTP status codes.
+
+`recover-leases` recovers attempts at or after expiry. Retryable failures wait for a bounded exponential delay. A permanent rejection or exhausted attempt budget creates a DLQ entry. `dlq-list` shows summary metadata and `dlq-inspect` adds the payload and delivery history. `dlq-replay` resets the attempt budget, preserving the generation count and target idempotency key.
+
 ## Storage and trust
 
 Use an operator-controlled database directory and parent path. SQLite reopens named files and manages adjacent rollback journals. The operator controls the namespace, file contents, policy, secret provisioning, system clock and processes running as the service account. Protect the entire directory from untrusted writers throughout each connection. Only use a local filesystem supporting SQLite locking and durable fsync. The inbox contains application data and needs the same protections as its database.
 
 The writable database is an owned 0600 regular file with one link. A verifier may also open an owned 0400 file. The store uses SQLite STRICT tables, FULL synchronous writes and DELETE rollback journaling. WAL and SHM sidecars disqualify a database. The read-only verifier checks the schema, sequence, chained digests and reconciliation in a single snapshot. Preserve audit heads independently if evidence must survive a privileged rewrite or rollback of the whole database.
 
-The Step 2 pre-release schema retains user_version 1 and uses the exact table definitions in `store.py`. Initialize a fresh store for Step 2. Retain the committed Step 1 verifier for Step 1 databases. Their historical decisions predate watermark ordering.
+The Step 3 pre-release schema retains user_version 1 and uses the exact table definitions in `store.py`. Initialize a fresh Step 3 store. Preserve older databases with the verifier from their originating commit.
 
 Ledger verification replays inbox events in admission order, reconciles the full watermark table, and checks checkpoint syntax, counters and links to successful audits for each source. The audit frame hashes the authenticated page bytes. To independently verify an opaque checkpoint's exact value, retain the poll receipt or authenticated page for comparison.
+
+The delivery audit has an independent hash chain. Verification reconstructs ten delivery fields per inbox row, checks causal claim order and recovery expiry, and reconciles every active dead letter. Retain the delivery policy used by the worker to verify its exact attempt budget, lease durations and retry delays.
 
 ## Candidate verification
 

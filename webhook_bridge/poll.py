@@ -43,8 +43,8 @@ def validate_endpoint(url):
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def http_error_302(self, req, fp, code, msg, headers):
-        fp.close()
-        raise PollTransportError("poll redirects are forbidden")
+        # Pass the original response to the caller without interpreting Location.
+        raise urllib.error.HTTPError(req.full_url, code, "redirect forbidden", headers, fp)
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
@@ -83,6 +83,22 @@ class _DeadlineHandler(urllib.request.HTTPHandler):
             self.timer.join()
 
 
+def read_bounded_response(response, limit, deadline):
+    body = bytearray()
+    while len(body) <= limit:
+        chunk = response.read1(min(65_536, limit + 1 - len(body)))
+        if time.monotonic() >= deadline:
+            raise TimeoutError("response deadline exceeded")
+        if not chunk:
+            break
+        body.extend(chunk)
+    if len(body) > limit:
+        raise OSError("response exceeds byte limit")
+    if response.length not in (None, 0):
+        raise OSError("incomplete response")
+    return bytes(body)
+
+
 def fetch_page(origin, path_and_query, signature, spec):
     request = urllib.request.Request(origin + path_and_query, headers={"X-Bridge-Signature": signature})
     deadline = time.monotonic() + spec.timeout_ms / 1000
@@ -95,20 +111,9 @@ def fetch_page(origin, path_and_query, signature, spec):
         with opener.open(request, timeout=remaining) as response:
             if response.status != 200:
                 raise PollTransportError("poll requires HTTP 200")
-            body = bytearray()
-            while len(body) <= spec.max_page_bytes:
-                chunk = response.read1(min(65_536, spec.max_page_bytes + 1 - len(body)))
-                if time.monotonic() >= deadline:
-                    raise PollTransportError("poll deadline exceeded")
-                if not chunk:
-                    break
-                body.extend(chunk)
-            if len(body) > spec.max_page_bytes:
-                raise PollTransportError("poll page exceeds byte limit")
-            if response.length not in (None, 0):
-                raise PollTransportError("incomplete poll response")
+            body = read_bounded_response(response, spec.max_page_bytes, deadline)
             signatures = response.headers.get_all("X-Source-Signature", [])
-            return bytes(body), signatures[0] if len(signatures) == 1 else ""
+            return body, signatures[0] if len(signatures) == 1 else ""
     except urllib.error.HTTPError as exc:
         exc.close()
         raise PollTransportError("upstream returned an HTTP error") from None

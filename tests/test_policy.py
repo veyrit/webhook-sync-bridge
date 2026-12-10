@@ -171,6 +171,63 @@ class PolicyTests(unittest.TestCase):
                     options[field] = invalid
                     self.load()
 
+    def test_delivery_defaults(self):
+        defaults = self.load().delivery
+        self.assertEqual((defaults.max_attempts, defaults.base_backoff_seconds,
+                          defaults.max_backoff_seconds, defaults.lease_seconds,
+                          defaults.batch_limit, defaults.target_timeout_ms), (5, 2, 300, 30, 50, 5000))
+
+    def test_poll_policy_without_delivery(self):
+        self.doc["sources"][0].update(poll=poll_options(), ordering_namespace="orders")
+        raw = json.dumps(self.doc, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+        loaded = self.load()
+        self.assertEqual(loaded.policy_sha256, hashlib.sha256(raw).hexdigest())
+        self.assertEqual(loaded.delivery, policy.DeliverySpec())
+
+    def test_explicit_delivery_digest(self):
+        old = self.load().policy_sha256
+        self.doc["delivery"] = vars(policy.DeliverySpec()).copy()
+        obj = self.load()
+        self.assertNotEqual(old, obj.policy_sha256)
+        expected = hashlib.sha256(json.dumps(self.doc, sort_keys=True, separators=(",", ":")).encode())
+        self.assertEqual(obj.policy_sha256, expected.hexdigest())
+
+    def test_delivery_closed_fields(self):
+        defaults = vars(policy.DeliverySpec())
+        for item in (None, [], {}, dict(defaults, max_delay=20), {k: v for k, v in defaults.items() if k != "lease_seconds"}):
+            self.doc["delivery"] = item
+            with self.subTest(item=item), self.assertRaises(policy.PolicyError):
+                self.load()
+
+    def test_delivery_limits(self):
+        fields = (("max_attempts", 1, 20), ("base_backoff_seconds", 1, 3600),
+                  ("max_backoff_seconds", 1, 86400), ("lease_seconds", 1, 3600),
+                  ("batch_limit", 1, 500), ("target_timeout_ms", 100, 30000))
+        for name, low, high in fields:
+            settings = dict(vars(policy.DeliverySpec()), base_backoff_seconds=1, max_backoff_seconds=86400)
+            self.doc["delivery"] = settings
+            for value in (low, high):
+                settings[name] = value
+                self.assertEqual(getattr(self.load().delivery, name), value)
+            for value in (low - 1, high + 1, True, False, str(low)):
+                settings[name] = value
+                with self.subTest(field=name, value=value), self.assertRaises(policy.PolicyError):
+                    self.load()
+
+    def test_delivery_backoff_bounds(self):
+        self.doc["delivery"] = dict(vars(policy.DeliverySpec()), base_backoff_seconds=5,
+                                    max_backoff_seconds=4)
+        with self.assertRaises(policy.PolicyError):
+            self.load()
+
+    def test_delivery_backoff_schedule(self):
+        spec = policy.DeliverySpec(base_backoff_seconds=3, max_backoff_seconds=14)
+        self.assertEqual([spec.backoff_seconds(n) for n in (1, 2, 3, 4, 20, 10**12)],
+                         [3, 6, 12, 14, 14, 14])
+        for invalid in (0, -1, True, 1.0):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                spec.backoff_seconds(invalid)
+
     def test_input_duplicate(self):
         text = json.dumps(self.doc).replace('"format_version": 1', '"format_version":1,"format_version":1')
         self.path.write_text(text)

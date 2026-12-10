@@ -16,6 +16,44 @@ class PolicyError(ValueError):
     pass
 
 
+def integer(value, low, high):
+    return type(value) is int and low <= value <= high
+
+
+_DELIVERY_BOUNDS = {
+    "max_attempts": (1, 20),
+    "base_backoff_seconds": (1, 3_600),
+    "max_backoff_seconds": (1, 86_400),
+    "lease_seconds": (1, 3_600),
+    "batch_limit": (1, 500),
+    "target_timeout_ms": (100, 30_000),
+}
+
+
+@dataclass(frozen=True)
+class DeliverySpec:
+    max_attempts: int = 5
+    base_backoff_seconds: int = 2
+    max_backoff_seconds: int = 300
+    lease_seconds: int = 30
+    batch_limit: int = 50
+    target_timeout_ms: int = 5_000
+
+    def __post_init__(self):
+        for name, (low, high) in _DELIVERY_BOUNDS.items():
+            if not integer(getattr(self, name), low, high):
+                raise PolicyError(f"invalid delivery {name}")
+        if self.max_backoff_seconds < self.base_backoff_seconds:
+            raise PolicyError("maximum backoff must cover the base delay")
+
+    def backoff_seconds(self, attempt_number: int) -> int:
+        if type(attempt_number) is not int or attempt_number < 1:
+            raise PolicyError("attempt number must be a positive integer")
+        # Larger exponents already exceed the configured cap.
+        exponent = min(attempt_number - 1, self.max_backoff_seconds.bit_length())
+        return min(self.max_backoff_seconds, self.base_backoff_seconds << exponent)
+
+
 @dataclass(frozen=True)
 class PollSpec:
     max_page_bytes: int
@@ -44,6 +82,7 @@ class Policy:
     max_body_bytes: int
     sources: dict[str, SourceSpec]
     policy_sha256: str
+    delivery: DeliverySpec = DeliverySpec()
 
 
 def read_regular(path, limit, *, private=False):
@@ -114,10 +153,6 @@ def closed(obj, *keys):
     return type(obj) is dict and obj.keys() == set(keys)
 
 
-def integer(value, low, high):
-    return type(value) is int and low <= value <= high
-
-
 def token(value, pattern=SLUG):
     return type(value) is str and pattern.fullmatch(value) is not None
 
@@ -157,7 +192,8 @@ def load_policy(path):
         obj = strict_json(raw.decode("utf-8"), 16)
     except (ValueError, OSError):
         raise PolicyError("cannot read strict policy JSON") from None
-    if not closed(obj, "format_version", "bridge_id", "max_body_bytes", "sources"):
+    required = ("format_version", "bridge_id", "max_body_bytes", "sources")
+    if not closed(obj, *required) and not closed(obj, *required, "delivery"):
         raise PolicyError("invalid policy fields")
     if not integer(obj["format_version"], 1, 1) or not token(obj["bridge_id"]):
         raise PolicyError("invalid policy version or bridge ID")
@@ -184,5 +220,10 @@ def load_policy(path):
             _allowlist(item["allowed_entity_types"], SLUG, 32),
             ordering_namespace=namespace, poll=_poll_spec(item["poll"]) if "poll" in item else None,
         )
+    delivery = DeliverySpec()
+    if "delivery" in obj:
+        if not closed(obj["delivery"], *_DELIVERY_BOUNDS):
+            raise PolicyError("invalid delivery fields")
+        delivery = DeliverySpec(**obj["delivery"])
     digest = hashlib.sha256(canonical(obj).encode("ascii")).hexdigest()
-    return Policy(obj["bridge_id"], obj["max_body_bytes"], sources, digest)
+    return Policy(obj["bridge_id"], obj["max_body_bytes"], sources, digest, delivery)

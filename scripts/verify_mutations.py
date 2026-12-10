@@ -140,6 +140,70 @@ CASES = {
 }
 
 
+# Append this slice after every existing case to preserve the historical run order.
+LEDGER = "tests.test_delivery_ledger.DeliveryLedgerTests.test_"
+HTTP_STATUS = "tests.test_delivery.DeliveryTests.test_status_classification"
+DELIVERY_CASES = {
+    "policy": [
+        ("delivery_limits", '"max_attempts": (1, 20)', '"max_attempts": (1, 21)'),
+        ("delivery_limits", '"target_timeout_ms": (100, 30_000)', '"target_timeout_ms": (99, 30_000)'),
+        ("delivery_backoff_bounds", "self.max_backoff_seconds < self.base_backoff_seconds", "False"),
+        ("delivery_backoff_schedule", "attempt_number - 1, self.max_backoff_seconds",
+         "attempt_number, self.max_backoff_seconds"),
+        ("delivery_backoff_schedule", "min(self.max_backoff_seconds, self.base_backoff_seconds << exponent)",
+         "self.base_backoff_seconds << exponent"),
+    ],
+    "store": [
+        ("causal_predecessor_blocks_until_delivered", "AND earlier.event_seq < e.event_seq",
+         "AND earlier.event_seq < 0"),
+        ("causal_predecessor_blocks_until_delivered", "AND earlier.entity_id = e.entity_id", ""),
+        ("causal_predecessor_blocks_until_delivered", "earlier.delivery_state NOT IN ('delivered', 'superseded')",
+         "earlier.delivery_state NOT IN ('delivered', 'superseded', 'dead_lettered')"),
+        ("fencing_owner_attempt_token", 'or row["lease_token"] != lease_token', "or False"),
+        ("fencing_owner_attempt_token", 'or row["lease_owner"] != worker_id', "or False"),
+        ("fencing_owner_attempt_token", 'or row["attempt_count"] != attempt_number', "or False"),
+        ("recovery_boundary_and_fencing", "AND lease_expires_at_unix <= ?", "AND lease_expires_at_unix < ?"),
+        ("last_expired_attempt_dead_letters", "and attempt < spec.max_attempts:", "and attempt <= spec.max_attempts:"),
+        ("repeated_dlq_replay_generation", "delivery_state='pending', attempt_count=0, next_attempt_at_unix=?",
+         "delivery_state='pending', attempt_count=attempt_count, next_attempt_at_unix=?"),
+        ("repeated_dlq_replay_generation", "generation += 1", "generation = 1"),
+        ("dlq_list_and_inspect_readonly", '"truncated": total > limit', '"truncated": total < limit'),
+        ("first_lease", "os.urandom(16).hex()", "os.urandom(15).hex()"),
+        (HTTP_STATUS, "status in (408, 425, 429)", "status in (425, 429)"),
+        (HTTP_STATUS, "status in (408, 425, 429)", "status in (408, 429)"),
+        (HTTP_STATUS, "status in (408, 425, 429)", "status in (408, 425)"),
+        (HTTP_STATUS, "status in (301, 302, 303, 307, 308)", "status in (301, 303, 307, 308)"),
+        (LEDGER + "causal_order", 'and states[event.predecessor].delivery_state != "delivered"', "and False"),
+        (LEDGER + "claim_due", "or now < event.next_attempt_at_unix:", ":"),
+        (LEDGER + "lease_duration", "duration != spec.lease_seconds", "False"),
+        (LEDGER + "attempt_number", "attempt != event.attempt_count + 1 or", "False or"),
+        (LEDGER + "settlement_token", 'or event.lease_token != row["lease_token"]', "or False"),
+        (LEDGER + "settlement_owner", 'elif event.lease_owner != row["worker_id"]:', "elif False:"),
+        (LEDGER + "early_recovery", "now < event.lease_expires_at_unix or", "False or"),
+        (LEDGER + "retry_delay", "wait != spec.backoff_seconds(event.attempt_count)", "False"),
+        (LEDGER + "exhaustion_limit", "and event.attempt_count != spec.max_attempts", "and False"),
+        (LEDGER + "state_projection",
+         "if tuple(row)[1:] != tuple(getattr(event, field) for field in _DELIVERY_COLUMNS):", "if False:"),
+        (LEDGER + "missing_dlq", "if stored_dlq != active_dlq:", "if False:"),
+        (LEDGER + "delivery_chain",
+         'or row["chain_sha256"] != _chain(tuple(row)[:-1], domain=b"webhook-bridge:v1:delivery-audit")', ""),
+    ],
+    "delivery": [
+        ("wire_contract", '"X-Bridge-Attempt": str(claim.attempt_number)', '"X-Bridge-Attempt": "0"'),
+        ("wire_contract", '"X-Bridge-Lease-Token": claim.lease_token', '"X-Bridge-Lease-Token": ""'),
+        ("crash_after_target_effect", ":{claim.event_seq}:", ":{claim.lease_token}:"),
+        ("proxy_disabled", "ProxyHandler({})", "ProxyHandler()"),
+        ("response_limit", "read_bounded_response(response, 65_536, deadline)",
+         "read_bounded_response(response, 65_537, deadline)"),
+        ("absolute_deadline", '"retryable", "TARGET_TIMEOUT", 0', '"retryable", "TARGET_TRANSPORT_ERROR", 0'),
+        ("arguments_before_claim", "integer(limit, 1, policy.delivery.batch_limit)",
+         "integer(limit, 0, policy.delivery.batch_limit)"),
+        ("batch_limit", "range(limit)", "range(limit - 1)"),
+        ("stale_worker_stops_batch", 'receipt["stale_leases_lost"] += 1', 'receipt["stale_leases_lost"] += 0'),
+    ],
+}
+
+
 def copy_tree(source, dest):
     for directory in ("webhook_bridge", "tests"):
         target = dest / directory
@@ -174,7 +238,7 @@ def run_tests(tree, test):
 
 def clean_control(tree):
     result = run_tests(tree, "all")
-    if result["ran"] < 268 or any(result[key] for key in
+    if result["ran"] < 327 or any(result[key] for key in
                                  ("failures", "errors", "skipped", "unexpected", "expected")):
         raise RuntimeError(f"clean control failed: {result}")
     return result["ran"]
@@ -209,14 +273,15 @@ def main():
         clean.mkdir(mode=0o700)
         copy_tree(ROOT, clean)
         before = clean_control(clean)
-        jobs = [(clean, module, *case) for module, cases in CASES.items() for case in cases]
+        jobs = [(clean, module, *case)
+                for group in (CASES, DELIVERY_CASES) for module, cases in group.items() for case in cases]
         with ProcessPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
             results = list(pool.map(check_case, jobs))
         for test_id, failure in results:
             print(f"FAILED {test_id}: {failure}" if failure else f"KILLED {test_id}")
         after = clean_control(clean)
         killed = sum(failure is None for _, failure in results)
-        if killed != len(jobs) or len(jobs) < 98 or before != after:
+        if killed != len(jobs) or len(jobs) < 140 or before != after:
             raise SystemExit(f"Mutation verification failed ({killed}/{len(jobs)} kills)")
         print(f"MUTATIONS PASS {killed}/{len(jobs)}; clean controls passed before and after")
 

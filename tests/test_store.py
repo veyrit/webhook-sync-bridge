@@ -395,3 +395,190 @@ os._exit(19)
         with self.assertRaisesRegex(store.StoreError, "schema"):
             store.ingest_webhook(legacy, self.policy, self.ring, "orders", self.header, self.raw, 11)
         self.assertEqual(legacy.read_bytes(), before)
+
+    def step3_event(self, key, sequence, entity="item"):
+        doc = dict(self.event, idempotency_key=key, source_sequence=sequence, entity_id=entity)
+        return self.ingest(json.dumps(doc).encode())["event_seq"]
+
+    def claim(self, now=12, worker="worker", seen=()):
+        return store.claim_next_delivery(self.db, self.policy, worker, now, seen)
+
+    def settle(self, claim, outcome="delivered", status=200, error="", now=12, **changes):
+        args = dict(event_seq=claim.event_seq, worker_id="worker", lease_token=claim.lease_token,
+                    attempt_number=claim.attempt_number, now_unix=now, outcome=outcome,
+                    http_status=status, error_code=error)
+        return store.settle_delivery(self.db, self.policy, **(args | changes))
+
+    def test_step2_schema_rejected_without_changes(self):
+        legacy = self.root / "step2"
+        legacy.touch(mode=0o600)
+        with closing(sqlite3.connect(legacy)) as conn:
+            for name, ddl in store.SCHEMA.items():
+                if name in ("dead_letter_queue", "delivery_audit"):
+                    continue
+                if name == "inbox_events":
+                    start = ddl.index("        delivery_state ")
+                    end = ddl.index("        UNIQUE ")
+                    ddl = (ddl[:start]
+                           + "        delivery_state TEXT NOT NULL CHECK (delivery_state IN ('pending', 'superseded')),\n"
+                           + "        duplicate_count INTEGER NOT NULL DEFAULT 0 CHECK (duplicate_count >= 0),\n"
+                           + ddl[end:])
+                conn.execute(ddl)
+            conn.execute("INSERT INTO bridge_meta VALUES (1, 'bridge', ?, 2)", ("0" * 64,))
+            conn.execute("PRAGMA user_version=1")
+            conn.commit()
+        before = legacy.read_bytes()
+        with self.assertRaisesRegex(store.StoreError, "schema"):
+            store.verify_ledger(legacy)
+        with self.assertRaisesRegex(store.StoreError, "schema"):
+            store.claim_next_delivery(legacy, self.policy, "worker", 12)
+        self.assertEqual(legacy.read_bytes(), before)
+
+    def test_first_lease(self):
+        event_seq = self.step3_event("first", 1)
+        claim = self.claim()
+        self.assertEqual((claim.event_seq, claim.attempt_number, claim.lease_expires_at_unix),
+                         (event_seq, 1, 42))
+        self.assertRegex(claim.lease_token, r"^[0-9a-f]{32}$")
+        self.assertEqual(self.sql("SELECT attempt_count,lease_owner,lease_token,lease_expires_at_unix "
+                                  "FROM inbox_events"), [(1, "worker", claim.lease_token, 42)])
+        self.assertEqual(self.sql("SELECT reason_code,lease_token FROM delivery_audit"),
+                         [("LEASE_ACQUIRED", claim.lease_token)])
+
+    def test_causal_predecessor_blocks_until_delivered(self):
+        first = self.step3_event("first", 1)
+        second = self.step3_event("second", 2)
+        other = self.step3_event("other", 1, entity="unrelated")
+        inflight = self.claim()
+        self.assertEqual(inflight.event_seq, first)
+        independent = self.claim()
+        self.assertIsNotNone(independent)
+        self.assertEqual(independent.event_seq, other)
+        self.settle(independent)
+        self.assertIsNone(self.claim())
+        self.settle(inflight, "retryable", 408, "TARGET_HTTP_408")
+        available = self.step3_event("during-retry", 2, entity="unrelated")
+        while_retrying = self.claim(13)
+        self.assertIsNotNone(while_retrying)
+        self.assertEqual(while_retrying.event_seq, available)
+        self.settle(while_retrying, now=13)
+        self.assertIsNone(self.claim(13))
+        again = self.claim(14)
+        self.assertEqual((again.event_seq, again.attempt_number), (first, 2))
+        self.settle(again, "permanent", 422, "TARGET_HTTP_4XX", now=14)
+        available = self.step3_event("during-dlq", 3, entity="unrelated")
+        while_dead = self.claim(15)
+        self.assertIsNotNone(while_dead)
+        self.assertEqual(while_dead.event_seq, available)
+        self.settle(while_dead, now=15)
+        self.assertIsNone(self.claim(99))
+        store.replay_dlq(self.db, self.policy, first, "operator", 99)
+        replay = self.claim(99)
+        self.assertEqual(replay.event_seq, first)
+        self.settle(replay, now=99)
+        self.assertEqual(self.claim(99).event_seq, second)
+
+    def test_seen_in_run(self):
+        self.step3_event("first", 1)
+        self.step3_event("other", 1, entity="unrelated")
+        self.assertEqual(self.claim(seen={1}).event_seq, 2)
+
+    def test_fencing_owner_attempt_token(self):
+        self.ingest()
+        claim = self.claim()
+        for change in ({"worker_id": "other"}, {"attempt_number": 2},
+                       {"attempt_number": True}, {"lease_token": "0" * 32}):
+            with self.subTest(field=list(change)), self.assertRaises(store.StaleLeaseError):
+                self.settle(claim, **change)
+        self.assertEqual(self.sql("SELECT transition FROM delivery_audit"), [("leased",)])
+        self.settle(claim)
+        with self.assertRaises(store.StaleLeaseError):
+            self.settle(claim)
+
+    def test_outcome_pairing(self):
+        self.ingest()
+        claim = self.claim()
+        for outcome, status, error in (("retryable", 422, "TARGET_HTTP_5XX"),
+                                       ("permanent", 429, "TARGET_HTTP_4XX"),
+                                       ("delivered", 204, "extra"), ("delivered", True, ""),
+                                       ("retryable", 500, "TARGET_TRANSPORT_ERROR"),
+                                       ("retryable", -1, "TARGET_TRANSPORT_ERROR")):
+            with self.subTest(outcome=outcome, status=status), self.assertRaises(store.StoreError):
+                self.settle(claim, outcome, status, error)
+        self.assertEqual(self.sql("SELECT transition FROM delivery_audit"), [("leased",)])
+
+    def test_recovery_boundary_and_fencing(self):
+        self.ingest()
+        claim = self.claim()
+        def recover(now):
+            return store.recover_expired_leases(self.db, self.policy, "recovery", now)
+        self.assertEqual(recover(41)["recovered_to_retry"], 0)
+        self.assertEqual(recover(42)["recovered_to_retry"], 1)
+        self.assertEqual(self.sql("SELECT last_error_code,next_attempt_at_unix FROM inbox_events"),
+                         [("LEASE_EXPIRED", 44)])
+        self.assertEqual(self.sql("SELECT worker_id,lease_token,lease_expires_at_unix FROM delivery_audit "
+                                  "WHERE transition='lease_recovered'"), [("recovery", claim.lease_token, 0)])
+        self.assertIsNone(self.claim(43))
+        next_claim = self.claim(44)
+        self.assertNotEqual(next_claim.lease_token, claim.lease_token)
+        with self.assertRaises(store.StaleLeaseError):
+            self.settle(claim, now=44)
+        self.assertEqual(self.settle(next_claim, now=44)["state_after"], "delivered")
+
+    def test_last_expired_attempt_dead_letters(self):
+        self.policy = replace(self.policy, delivery=replace(self.policy.delivery, max_attempts=1))
+        self.ingest()
+        claim = self.claim()
+        result = store.recover_expired_leases(self.db, self.policy, "recovery", claim.lease_expires_at_unix)
+        self.assertEqual((result["dead_lettered"], result["recovered_to_retry"]), (1, 0))
+        item = store.inspect_dlq(self.db, claim.event_seq)
+        self.assertEqual((item["terminal_reason_code"], item["last_error_code"]),
+                         ("MAX_ATTEMPTS_EXHAUSTED", "LEASE_EXPIRED_MAX_ATTEMPTS"))
+
+    def test_dlq_list_and_inspect_readonly(self):
+        for i in range(3):
+            self.step3_event(str(i), 1, entity=str(i))
+            self.settle(self.claim(), "permanent", 404, "TARGET_HTTP_4XX")
+        self.db.chmod(0o400)
+        listing = store.list_dlq(self.db, self.policy, "orders", limit=2)
+        self.assertEqual((listing["total_dlq_events"], listing["truncated"]), (3, True))
+        self.assertEqual([item["event_seq"] for item in listing["items"]], [1, 2])
+        self.assertEqual(set(listing["items"][0]), {
+            "attempt_count", "dead_lettered_at_unix", "entity_id", "entity_type", "event_seq", "event_type",
+            "idempotency_key", "last_error_code", "last_http_status", "replay_generation", "source_id",
+            "source_sequence", "terminal_reason_code",
+        })
+        self.assertEqual(store.list_dlq(self.db, source_id="other")["items"], [])
+        with self.assertRaises(store.StoreError):
+            store.list_dlq(self.db, self.policy, source_id="other")
+        item = store.inspect_dlq(self.db, 1, self.policy)
+        self.assertEqual(item["data"], self.event["data"])
+        self.assertEqual([row["transition"] for row in item["delivery_history"]], ["leased", "dead_lettered"])
+        for limit in (0, 501, True):
+            with self.assertRaises(store.StoreError):
+                store.list_dlq(self.db, limit=limit)
+
+    def test_repeated_dlq_replay_generation(self):
+        seq = self.step3_event("first", 1)
+        for generation in (1, 2):
+            claim = self.claim(now=15)
+            self.assertEqual(claim.attempt_number, 1)
+            self.settle(claim, "permanent", 422, "TARGET_HTTP_4XX", now=15)
+            self.assertEqual(store.inspect_dlq(self.db, seq)["replay_generation"], generation)
+            replay = store.replay_dlq(self.db, self.policy, seq, "replay", 15)
+            self.assertEqual(replay["dlq_count"], generation)
+            self.assertEqual(self.sql("SELECT delivery_state,attempt_count,next_attempt_at_unix,dlq_count,"
+                                      "last_error_code,last_http_status FROM inbox_events"),
+                             [("pending", 0, 15, generation, "", 0)])
+            with self.assertRaises(store.StoreError):
+                store.replay_dlq(self.db, self.policy, seq, "replay", 15)
+        self.settle(self.claim(now=15), now=15)
+        self.assertEqual(store.list_dlq(self.db)["total_dlq_events"], 0)
+
+    def test_invalid_worker_and_time_overflow(self):
+        self.ingest()
+        for now, worker in ((2**63-2, "valid"), (2**63-32, "valid"), (12, "!")):
+            with self.assertRaises(store.StoreError):
+                self.claim(now, worker)
+        self.assertEqual(self.sql("SELECT delivery_state FROM inbox_events"), [("pending",)])
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM delivery_audit"), [(0,)])
