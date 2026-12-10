@@ -583,17 +583,26 @@ os._exit(19)
         self.assertEqual(self.sql("SELECT delivery_state FROM inbox_events"), [("pending",)])
         self.assertEqual(self.sql("SELECT COUNT(*) FROM delivery_audit"), [(0,)])
 
+
+class VersionFloorTests(unittest.TestCase):
     def test_sqlite_version_floor(self):
+        source = SourceSpec("orders", 60, frozenset({"changed"}), frozenset({"order"}))
+        policy = Policy("bridge", 4096, {"orders": source}, "0" * 64)
         for version, expected_error in (
             ((3, 36, 9), "SQLite 3.37.0 or newer required"),
             ((3, 37, 0), None),
             ((3, 45, 1), None),
         ):
-            with self.subTest(version=version), patch.object(sqlite3, "sqlite_version_info", version):
+            with (
+                tempfile.TemporaryDirectory(dir="/tmp") as tmp,
+                patch.object(sqlite3, "sqlite_version_info", version),
+            ):
+                db = Path(tmp) / "inbox"
                 try:
-                    self.verify()
+                    store.init_db(db, policy, 2)
+                    store.verify_ledger(db, policy)
                 except store.StoreError as exc:
                     error = str(exc)
                 else:
                     error = None
-                self.assertEqual(error, expected_error)
+            self.assertEqual(error, expected_error, f"reported SQLite version {version}")

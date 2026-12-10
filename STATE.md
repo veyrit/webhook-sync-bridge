@@ -20,7 +20,7 @@ The private Huawei benchmark receipt records median rates of 1,024.219 signed we
 
 Hosted Tests run #48492915429 rejected Ubuntu 24.04's SQLite 3.45.1 at the former 3.46.1 version guard. The companion Secret scan run #48492915482 passed. The bridge now requires SQLite 3.37.0 or newer for STRICT tables and `PRAGMA table_list`. Ubuntu 24.04 (3.45.1), Debian 13 (3.46.1) and openSUSE Tumbleweed (3.54.1) meet this floor.
 
-The Huawei gate covers 385 tests and 162/162 mutations. The boundary test exercises rejection at 3.36.9 and acceptance at 3.37.0 and 3.45.1 by substituting the reported SQLite version. The source change updates the wheel, manifest and checksum index.
+The Huawei gate covers 385 tests and 163 mutations. The boundary test initializes and verifies a fresh database under each reported SQLite version. It expects rejection at 3.36.9 and acceptance at 3.37.0 and 3.45.1. The mutation suite checks both a floor that is too low and the former 3.46.1 floor. The source change updates the wheel, manifest and checksum index.
 
 | Artifact or projection | SHA-256 |
 |---|---|

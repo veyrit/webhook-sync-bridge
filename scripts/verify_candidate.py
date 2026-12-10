@@ -70,7 +70,7 @@ def verify(work):
     mutation = timed("mutations", "scripts/verify_mutations.py")
     killed, total = map(int, match_line(
         r"^MUTATIONS PASS (\d+)/(\d+); clean controls passed before and after$", mutation))
-    if killed != total or total < 162:
+    if killed != total or total < 163:
         raise RuntimeError("mutation suite incomplete")
     wheel = timed("wheel", "scripts/verify_wheel.py")
     digest = match_line(r"^WHEEL PASS ([a-f0-9]{64})$", wheel)

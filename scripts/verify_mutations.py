@@ -237,7 +237,10 @@ RELEASE_CASES = {
         (ARCH + "stylesheet_processing_instruction", 'or b"<?" in raw:', ":"),
     ],
     "store": [
-        ("sqlite_version_floor", "sqlite3.sqlite_version_info < (3, 37, 0)", "sqlite3.sqlite_version_info < (3, 46, 1)"),
+        ("tests.test_store.VersionFloorTests.test_sqlite_version_floor",
+         "sqlite3.sqlite_version_info < (3, 37, 0)", "sqlite3.sqlite_version_info < (3, 46, 1)"),
+        ("tests.test_store.VersionFloorTests.test_sqlite_version_floor",
+         "sqlite3.sqlite_version_info < (3, 37, 0)", "sqlite3.sqlite_version_info < (3, 36, 9)"),
     ],
 }
 
@@ -312,7 +315,7 @@ def main():
             print(f"FAILED {test_id}: {failure}" if failure else f"KILLED {test_id}")
         after = clean_control(clean)
         killed = sum(failure is None for _, failure in results)
-        if killed != len(jobs) or len(jobs) < 162 or before != after:
+        if killed != len(jobs) or len(jobs) < 163 or before != after:
             raise SystemExit(f"Mutation verification failed ({killed}/{len(jobs)} kills)")
         print(f"MUTATIONS PASS {killed}/{len(jobs)}; clean controls passed before and after")
 
