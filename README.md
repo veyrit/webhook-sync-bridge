@@ -15,7 +15,7 @@ A billing service retries a webhook after losing its acknowledgement. An orders 
 
 ## Reproduce the case
 
-From the repository root on Linux with CPython 3.13 and SQLite 3.46.1 or later, run these commands. The demo provisions its own keys, starts the signed feed and flaky target on ephemeral loopback ports, and cleans up its private workspace. The candidate gate also builds and verifies a release bundle. [Demo and release](docs/CLAIMS.md#demo-and-release), [host scope](docs/CLAIMS.md#trust-boundaries).
+From the repository root on Linux with CPython 3.13 and SQLite 3.37.0 or newer, run these commands. The demo provisions its own keys, starts the signed feed and flaky target on ephemeral loopback ports, and cleans up its private workspace. The candidate gate also builds and verifies a release bundle. [Demo and release](docs/CLAIMS.md#demo-and-release), [host scope](docs/CLAIMS.md#trust-boundaries).
 
 ```sh
 python3 -I -B scripts/demo.py

@@ -65,12 +65,12 @@ def verify(work):
 
     unit = timed("unittest", "-m", "unittest", "discover", "-s", "tests", "-t", ".")
     tests = int(match_line(r"^Ran (\d+) tests? in .+$", unit))
-    if tests < 360 or unit.splitlines()[-1] != "OK":
+    if tests < 385 or unit.splitlines()[-1] != "OK":
         raise RuntimeError("unit suite incomplete")
     mutation = timed("mutations", "scripts/verify_mutations.py")
     killed, total = map(int, match_line(
         r"^MUTATIONS PASS (\d+)/(\d+); clean controls passed before and after$", mutation))
-    if killed != total or total < 158:
+    if killed != total or total < 162:
         raise RuntimeError("mutation suite incomplete")
     wheel = timed("wheel", "scripts/verify_wheel.py")
     digest = match_line(r"^WHEEL PASS ([a-f0-9]{64})$", wheel)

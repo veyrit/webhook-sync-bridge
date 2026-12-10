@@ -23,7 +23,7 @@ if __name__ == "__main__":
 from scripts import build_wheel, evidence_png
 
 
-MANIFEST_SHA256 = "49051a66a1c79c4c24683790a75f2d5c4efac74955fbc1109b6473b47cb2f837"
+MANIFEST_SHA256 = "8cf399600f556c9c77659dc1ebef7189c57cb1e6e8ffae970b7972ecc6deb9d5"
 BEFORE_PNG_SHA256 = "b690f40451e31adf445ad7368b38dc58e539c3831f7438dfa09fc9d0cca8ecce"
 AFTER_PNG_SHA256 = "30301a3c0258c83d5d5c855f596b769c39917df09fe47221b9be18f21a232c3a"
 WHEEL = build_wheel.FILENAME

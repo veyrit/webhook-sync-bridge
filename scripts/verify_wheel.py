@@ -452,8 +452,8 @@ def main():
         installed_run = exercise(installed, work / "installed-run", env, keys)
         require(source_run == installed_run, "source and installed CLI receipts differ")
         wheel_digest = hashlib.sha256(wheel_data).hexdigest()
-        require(wheel_digest == "a380fbb4f98fc6119baf4c3d33d6b677408ec17c28cb5226d268acf1da507fb7",
-                "Step 3 wheel digest")
+        require(wheel_digest == "e9f4a776634aa24bd12a6bd637350a5cd4247d3614f8ca56155e5770bf1b47e4",
+                "pinned wheel digest")
         print("WHEEL PASS", wheel_digest)
 
 

@@ -1,6 +1,6 @@
 # Webhook sync bridge
 
-The bridge runs with CPython 3.13 and SQLite 3.46.1 or later. Pass the policy, secret ring and database paths explicitly. `policy.py` admits bounded regular files, defines strict JSON parsing and computes the canonical policy digest. `auth.py` admits private key rings and authenticates the exact payload bytes. `payload.py` validates the authenticated envelope. `store.py` owns the SQLite transactions, audit chain and read-only ledger verifier.
+The bridge runs with CPython 3.13 and SQLite 3.37.0 or newer. Pass the policy, secret ring and database paths explicitly. `policy.py` admits bounded regular files, defines strict JSON parsing and computes the canonical policy digest. `auth.py` admits private key rings and authenticates the exact payload bytes. `payload.py` validates the authenticated envelope. `store.py` owns the SQLite transactions, audit chain and read-only ledger verifier.
 
 ## Admission
 

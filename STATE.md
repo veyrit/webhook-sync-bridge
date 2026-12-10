@@ -8,27 +8,33 @@ Step 2 was committed at `d10de8e22fe65bfc5f28dc45440254e9224c3c4a` with 268 unit
 
 Step 3 was committed at `9d130c9903777e514d2cc90d7c0ce5aff002e667` with 327 unit tests and 140 assertion-killed mutations.
 
-## Step 4 Staged Candidate
+Step 4 was committed at `2d46225560076188ed315657a5df109adddf9b09` with 384 unit tests and 161 assertion-killed mutations.
 
-The source candidate adds a signed multi-source stress fixture, an independent reference model, 200 randomized operation histories, a three-trial benchmark and a self-contained demo. The gate runs 384 unit tests and 161 mutations. The Step 3 runtime and wheel are identical in this slice.
+Step 4 added a signed multi-source stress fixture, an independent reference model, 200 randomized operation histories, a three-trial benchmark and a self-contained demo. It preserved the Step 3 runtime and wheel.
 
 On the seeded workload, 5,017 admission decisions yielded 5,009 inbox rows. Of those rows, 4,530 were superseded, 478 were delivered and one remained in the DLQ. The sink received 485 POSTs and applied 478 distinct effects in causal order. The stress gate verifies both audit chains and compares the complete deterministic projections. The smaller release demo recovered one lease and replayed one dead letter.
 
 The private Huawei benchmark receipt records median rates of 1,024.219 signed webhook admissions/s, 8,783.157 polled events/s, 80.555 fenced target deliveries/s and 11,691.055 verified events/s. Each stage processed 5,000 events in each of three fresh trials. See `README.md` for time and memory measurements and `docs/CLAIMS.md` for the evidence index.
+
+## Step 5 SQLite floor candidate
+
+Hosted Tests run #48492915429 rejected Ubuntu 24.04's SQLite 3.45.1 at the former 3.46.1 version guard. The companion Secret scan run #48492915482 passed. The bridge now requires SQLite 3.37.0 or newer for STRICT tables and `PRAGMA table_list`. Ubuntu 24.04 (3.45.1), Debian 13 (3.46.1) and openSUSE Tumbleweed (3.54.1) meet this floor.
+
+The Huawei gate covers 385 tests and 162/162 mutations. The boundary test exercises rejection at 3.36.9 and acceptance at 3.37.0 and 3.45.1 by substituting the reported SQLite version. The source change updates the wheel, manifest and checksum index.
 
 | Artifact or projection | SHA-256 |
 |---|---|
 | Stress oracle | `abaad9289d6cb7eaba7512f8161441836cd4d8c1d6e7f8b683c15f703d9c8d9c` |
 | Stress outputs | `47657cb3734e14ddcfeca82bcf3cc4e690dcae3622b1039e14c4c41143811afc` |
 | Benchmark deterministic outputs | `6611e4b977d5bfaac0c3ba1d4ec2c7d873f7b9f245210fc1f076170b896c74c4` |
-| Stored wheel | `a380fbb4f98fc6119baf4c3d33d6b677408ec17c28cb5226d268acf1da507fb7` |
+| Stored wheel | `e9f4a776634aa24bd12a6bd637350a5cd4247d3614f8ca56155e5770bf1b47e4` |
 | Architecture SVG | `e8ac015c8d475c22d38062c3f6f338665b13e4d89888a0bdb2dba48502983ede` |
 | Before evidence JSON | `f5da96a0d3e3fbb22f163d18f484b31abc69cb5655f3e8e3af16d32198306007` |
 | After evidence JSON | `451a139da5802a75add8595e09e77f97d5dea2f05625c8c5ae8552ec0951d83a` |
 | Before PNG | `b690f40451e31adf445ad7368b38dc58e539c3831f7438dfa09fc9d0cca8ecce` |
 | After PNG | `30301a3c0258c83d5d5c855f596b769c39917df09fe47221b9be18f21a232c3a` |
-| Release manifest | `49051a66a1c79c4c24683790a75f2d5c4efac74955fbc1109b6473b47cb2f837` |
-| SHA256SUMS | `9bde4c707ff35eb39c9b5e6bc2e39e6e1bec08dccca5e5bba3a803a11aa70128` |
+| Release manifest | `8cf399600f556c9c77659dc1ebef7189c57cb1e6e8ffae970b7972ecc6deb9d5` |
+| SHA256SUMS | `48e41b4c13bf14739a9067021ea566fce7ac89b16f16f43979a23f4f961e427f` |
 
 The candidate awaits independent read-only agy Auditor review.
 

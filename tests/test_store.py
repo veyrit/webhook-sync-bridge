@@ -582,3 +582,18 @@ os._exit(19)
                 self.claim(now, worker)
         self.assertEqual(self.sql("SELECT delivery_state FROM inbox_events"), [("pending",)])
         self.assertEqual(self.sql("SELECT COUNT(*) FROM delivery_audit"), [(0,)])
+
+    def test_sqlite_version_floor(self):
+        for version, expected_error in (
+            ((3, 36, 9), "SQLite 3.37.0 or newer required"),
+            ((3, 37, 0), None),
+            ((3, 45, 1), None),
+        ):
+            with self.subTest(version=version), patch.object(sqlite3, "sqlite_version_info", version):
+                try:
+                    self.verify()
+                except store.StoreError as exc:
+                    error = str(exc)
+                else:
+                    error = None
+                self.assertEqual(error, expected_error)

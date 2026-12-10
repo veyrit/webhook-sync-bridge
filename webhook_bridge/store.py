@@ -204,8 +204,8 @@ def _configure(conn, readonly):
 
 @contextmanager
 def _connection(path, *, creating=False, readonly=False):
-    if sqlite3.sqlite_version_info < (3, 46, 1):
-        raise StoreError("SQLite 3.46.1 or newer required")
+    if sqlite3.sqlite_version_info < (3, 37, 0):
+        raise StoreError("SQLite 3.37.0 or newer required")
     with _LOCAL_LOCK, _parent(path) as (parent, name):
         _check_sidecars(parent, name, creating)
         access = os.O_RDONLY if readonly else os.O_RDWR

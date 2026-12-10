@@ -236,6 +236,9 @@ RELEASE_CASES = {
         (ARCH + "external_paint", 'if not re.fullmatch(r"none|#[0-9a-f]{6}", element.get(name, "none")):', "if False:"),
         (ARCH + "stylesheet_processing_instruction", 'or b"<?" in raw:', ":"),
     ],
+    "store": [
+        ("sqlite_version_floor", "sqlite3.sqlite_version_info < (3, 37, 0)", "sqlite3.sqlite_version_info < (3, 46, 1)"),
+    ],
 }
 
 
@@ -265,7 +268,7 @@ def run_tests(tree, test):
 
 def clean_control(tree):
     result = run_tests(tree, "all")
-    if result["ran"] < 360 or any(result[key] for key in
+    if result["ran"] < 385 or any(result[key] for key in
                                  ("failures", "errors", "skipped", "unexpected", "expected")):
         raise RuntimeError(f"clean control failed: {result}")
     return result["ran"]
@@ -309,7 +312,7 @@ def main():
             print(f"FAILED {test_id}: {failure}" if failure else f"KILLED {test_id}")
         after = clean_control(clean)
         killed = sum(failure is None for _, failure in results)
-        if killed != len(jobs) or len(jobs) < 158 or before != after:
+        if killed != len(jobs) or len(jobs) < 162 or before != after:
             raise SystemExit(f"Mutation verification failed ({killed}/{len(jobs)} kills)")
         print(f"MUTATIONS PASS {killed}/{len(jobs)}; clean controls passed before and after")
 

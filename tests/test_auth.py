@@ -135,7 +135,7 @@ class AuthTests(unittest.TestCase):
     def test_poll_header_grammar(self):
         header = self.poll_response()
         for malformed in (header + " ", header[:-1], header.replace("t=100", "t=0100"),
-                          header.upper(), header * 4, header.replace("100", str(2**63))):
+                          header.upper(), header * 4, header.replace("t=100,", f"t={2**63},", 1)):
             self.assertEqual(self.verify_response(malformed).reason_code, "MALFORMED_SIGNATURE_HEADER")
 
     def test_private_modes(self):
@@ -284,6 +284,12 @@ class AuthTests(unittest.TestCase):
             with self.assertRaises(auth.AuthConfigError):
                 auth.sign_webhook(self.ring, "shop", "k", t, self.body)
 
+        with self.subTest(mac_contains="100"):
+            mac = "100" + "a" * 61
+            header = f"t={2**63},kid=k,v1={mac}"
+            self.assertIsNotNone(auth.HEADER.fullmatch(header))
+            self.assertEqual(self.verify(header).reason_code, "MALFORMED_SIGNATURE_HEADER")
+
     def test_invalid_mac_before_skew(self):
         self.assertEqual(self.verify(now=10000, body=b"else").reason_code, "SIGNATURE_INVALID")
 
@@ -353,9 +359,10 @@ def reject_header(transform):
 for name, transform in [
     ("leading_space", lambda h: " " + h), ("trailing_newline", lambda h: h + "\n"),
     ("space_separator", lambda h: h.replace(",", ", ")), ("repeated_field", lambda h: h + ",kid=k"),
-    ("nonascii", lambda h: h.replace("100", "١٠٠")), ("leading_zero", lambda h: h.replace("100", "0100")),
-    ("timestamp_overflow", lambda h: h.replace("100", str(2**63))),
-    ("negative_timestamp", lambda h: h.replace("100", "-1")),
+    ("nonascii", lambda h: h.replace("t=100,", "t=١٠٠,", 1)),
+    ("leading_zero", lambda h: h.replace("t=100,", "t=0100,", 1)),
+    ("timestamp_overflow", lambda h: h.replace("t=100,", f"t={2**63},", 1)),
+    ("negative_timestamp", lambda h: h.replace("t=100,", "t=-1,", 1)),
     ("kid_case", lambda h: h.replace("kid=k", "kid=K")),
     ("short_mac", lambda h: h[:-1]), ("uppercase_mac", lambda h: h[:-1] + "A"),
     ("too_long", lambda h: h * 4), ("reordered_fields", lambda h: ",".join(reversed(h.split(",")))),
