@@ -32,7 +32,7 @@ Use an operator-controlled database directory and parent path. SQLite reopens na
 
 The writable database is an owned 0600 regular file with one link. A verifier may also open an owned 0400 file. The store uses SQLite STRICT tables, FULL synchronous writes and DELETE rollback journaling. WAL and SHM sidecars disqualify a database. The read-only verifier checks the schema, sequence, chained digests and reconciliation in a single snapshot. Preserve audit heads independently if evidence must survive a privileged rewrite or rollback of the whole database.
 
-The Step 3 pre-release schema retains user_version 1 and uses the exact table definitions in `store.py`. Initialize a fresh Step 3 store. Preserve older databases with the verifier from their originating commit.
+Steps 3 and 4 use the same pre-release schema at user_version 1 with the exact table definitions in `store.py`. Initialize a fresh store for the source candidate. Preserve older databases with the verifier from their originating commit.
 
 Ledger verification replays inbox events in admission order, reconciles the full watermark table, and checks checkpoint syntax, counters and links to successful audits for each source. The audit frame hashes the authenticated page bytes. To independently verify an opaque checkpoint's exact value, retain the poll receipt or authenticated page for comparison.
 
@@ -43,3 +43,11 @@ The delivery audit has an independent hash chain. Verification reconstructs ten 
 Run `python3.13 -I -B scripts/verify_candidate.py`. The gate uses private 0700 staging directories under `/tmp`, including on Debian 13 where a 0002 umask yields 0775 directories and 0664 source files. Keep test keys, databases and wheels inside those temporary trees. The gate writes its atomic `candidate.json` in temporary storage and prints the report before cleanup.
 
 Compare canonical JSON receipts, audit heads and normalized ZIP_STORED wheel bytes across hosts. SQLite writes the library version into database header bytes 96 through 99. Compression output can also vary between zlib implementations. Raw SQLite files and deflated archives are unsuitable cross-host digest fixtures.
+
+## Stress, performance and release evidence
+
+Keep the reference model in `scripts/stress_data.py` independent of `webhook_bridge`. Seed 20261210 determines the workload. Generate secret material and lease tokens afresh. Replay wall-clock scenarios with explicit timestamps. Exercise real loopback HTTP for signed poll responses and target POSTs. Verify both chains on every stress run, then compare the admission history, watermark and cursor tables, delivery dispositions and target effects with the model.
+
+Use `python3.13 -I -B scripts/demo.py` for the small recovery scenario and `python3.13 -I -B scripts/benchmark.py` for a fresh three-trial receipt. Record benchmark times separately from deterministic results. The release gate builds the SVG and two 1000×750 bitmap evidence cards. Their PNG streams use hand-built stored DEFLATE blocks with fixed Adler-32 and CRC-32 checksums. The manifest binds these cards, canonical evidence JSON, the architecture SVG and the stored wheel.
+
+Build with `scripts/release_candidate.py --out DIR` and check with `scripts/release_candidate.py --verify DIR --manifest-sha256 DIGEST` under CPython 3.13. Choose an operator-controlled parent supporting Linux no-replace rename. Every bundle directory is 0700 and each member is an owned, single-link 0600 regular file. Keep the Huawei receipt and verified sample under the private `.git/utility6-step4/` directory. Compare both PNGs, the manifest, wheel, evidence JSON and oracle projections on the two checkout umasks. Exclude lease tokens, delivery chain heads, keys, ports, raw database bytes and durations from cross-host digest fixtures.

@@ -1,5 +1,6 @@
 """Run the offline candidate checks from a private copy of the build inputs."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,39 +34,75 @@ def match_line(pattern, output):
     return matches[0]
 
 
+def copy_inputs(source, tree):
+    """Copy the release gate inputs, without VCS state, secrets or build artifacts."""
+    files = ["LICENSE", "pyproject.toml", "README.md", "docs/CLAIMS.md", "docs/architecture.svg"]
+    for pattern in ("webhook_bridge/*.py", "scripts/*.py", "tests/*.py", "examples/*.json"):
+        files.extend(p.relative_to(source) for p in sorted(source.glob(pattern)))
+    for name in files:
+        target = tree / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / name, target)
+
+
 def verify(work):
     start = time.monotonic()
     tree = work / "candidate"
     tree.mkdir(mode=0o700)
-    for name in ("LICENSE", "pyproject.toml"):
-        shutil.copy2(ROOT / name, tree / name)
-    for directory in ("webhook_bridge", "scripts", "tests"):
-        target = tree / directory
-        target.mkdir()
-        for source in (ROOT / directory).glob("*.py"):
-            shutil.copy2(source, target / source.name)
+    copy_inputs(ROOT, tree)
     env = {
         "PATH": os.defpath, "HOME": str(work), "TMPDIR": str(work), "LC_ALL": "C", "TZ": "UTC",
         "PIP_NO_INDEX": "1", "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
         "GIT_PAGER": "cat", "GH_PAGER": "cat",
     }
-    unit = run_gate(tree, env, "-m", "unittest", "discover", "-s", "tests", "-t", ".")
+    wall = {}
+
+    def timed(name, *args):
+        begin = time.monotonic()
+        output = run_gate(tree, env, *args)
+        wall[name] = round(time.monotonic() - begin, 3)
+        return output
+
+    unit = timed("unittest", "-m", "unittest", "discover", "-s", "tests", "-t", ".")
     tests = int(match_line(r"^Ran (\d+) tests? in .+$", unit))
-    if tests < 327 or unit.splitlines()[-1] != "OK":
+    if tests < 360 or unit.splitlines()[-1] != "OK":
         raise RuntimeError("unit suite incomplete")
-    mutation_start = time.monotonic()
-    mutation = run_gate(tree, env, "scripts/verify_mutations.py")
-    mutation_seconds = round(time.monotonic() - mutation_start, 3)
+    mutation = timed("mutations", "scripts/verify_mutations.py")
     killed, total = map(int, match_line(
         r"^MUTATIONS PASS (\d+)/(\d+); clean controls passed before and after$", mutation))
-    if killed != total or total < 140:
+    if killed != total or total < 158:
         raise RuntimeError("mutation suite incomplete")
-    wheel = run_gate(tree, env, "scripts/verify_wheel.py")
+    wheel = timed("wheel", "scripts/verify_wheel.py")
     digest = match_line(r"^WHEEL PASS ([a-f0-9]{64})$", wheel)
+    stress = timed("stress", "scripts/verify_stress.py")
+    count, oracle, outputs = match_line(
+        r"^STRESS PASS events=(\d+) seed=20261210 oracle_sha256=([a-f0-9]{64}) outputs_sha256=([a-f0-9]{64})$", stress)
+    if int(count) < 5000:
+        raise RuntimeError("stress workload incomplete")
+    arch = timed("architecture", "scripts/architecture.py", "--check")
+    match_line(r"^ARCHITECTURE PASS$", arch)
+    bundle = work / "rc"
+    built = timed("release_build", "scripts/release_candidate.py", "--out", str(bundle))
+    manifest = match_line(r"^RELEASE BUILT manifest_sha256=([a-f0-9]{64})$", built)
+    checked = timed("release_verify", "scripts/release_candidate.py", "--verify", str(bundle),
+                    "--manifest-sha256", manifest)
+    if match_line(r"^RELEASE VERIFIED manifest_sha256=([a-f0-9]{64})$", checked) != manifest:
+        raise RuntimeError("release manifest mismatch")
+
+    def file_digest(name):
+        return hashlib.sha256((bundle / name).read_bytes()).hexdigest()
+
+    if file_digest("webhook_sync_bridge-1.0.0-py3-none-any.whl") != digest:
+        raise RuntimeError("published wheel differs from verified wheel")
     report = {
         "tests": tests, "mutations_killed": killed, "mutations_total": total, "wheel_sha256": digest,
+        "stress_events": int(count), "seed": 20261210, "oracle_sha256": oracle, "outputs_sha256": outputs,
+        "manifest_sha256": manifest, "before_png_sha256": file_digest("before/before.png"),
+        "after_png_sha256": file_digest("after/after.png"), "architecture_sha256": file_digest("docs/architecture.svg"),
+        "before_evidence_sha256": file_digest("before/evidence.json"),
+        "after_evidence_sha256": file_digest("after/evidence.json"), "sums_sha256": file_digest("SHA256SUMS"),
         "python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
-        "mutation_wall_seconds": mutation_seconds,
+        "stage_wall_seconds": wall, "mutation_wall_seconds": wall["mutations"],
         "gate_wall_seconds": round(time.monotonic() - start, 3),
     }
     staging = work / "candidate.json.tmp"

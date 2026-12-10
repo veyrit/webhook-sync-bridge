@@ -1,0 +1,53 @@
+{
+  "format_version": 1,
+  "bridge_id": "operations",
+  "max_body_bytes": 16384,
+  "sources": [
+    {
+      "source_id": "billing_webhooks",
+      "max_skew_seconds": 60,
+      "allowed_event_types": [
+        "record.updated"
+      ],
+      "allowed_entity_types": [
+        "record"
+      ]
+    },
+    {
+      "source_id": "orders_webhooks",
+      "ordering_namespace": "orders",
+      "max_skew_seconds": 60,
+      "allowed_event_types": [
+        "record.updated"
+      ],
+      "allowed_entity_types": [
+        "record"
+      ]
+    },
+    {
+      "source_id": "orders_poll",
+      "ordering_namespace": "orders",
+      "max_skew_seconds": 60,
+      "allowed_event_types": [
+        "record.updated"
+      ],
+      "allowed_entity_types": [
+        "record"
+      ],
+      "poll": {
+        "max_page_bytes": 262144,
+        "max_events_per_page": 250,
+        "max_pages_per_run": 10,
+        "timeout_ms": 5000
+      }
+    }
+  ],
+  "delivery": {
+    "max_attempts": 3,
+    "base_backoff_seconds": 2,
+    "max_backoff_seconds": 30,
+    "lease_seconds": 15,
+    "batch_limit": 100,
+    "target_timeout_ms": 5000
+  }
+}

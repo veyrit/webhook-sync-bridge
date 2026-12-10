@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +11,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from scripts.verify_candidate import copy_inputs
 ORDERING = "tests.test_ordering.OrderingTests.test_"
 POLL = "tests.test_poll.PollTests.test_"
 
@@ -204,12 +205,38 @@ DELIVERY_CASES = {
 }
 
 
-def copy_tree(source, dest):
-    for directory in ("webhook_bridge", "tests"):
-        target = dest / directory
-        target.mkdir(mode=0o700)
-        for file in (source / directory).glob("*.py"):
-            shutil.copyfile(file, target / file.name)
+ARCH = "tests.test_architecture.ArchitectureTests.test_"
+RC = "tests.test_release_candidate.ReleaseTests.test_"
+STRESS = "tests.test_stress.StressTests.test_"
+RELEASE_CASES = {
+    "scripts/verify_stress": [
+        (STRESS + "audit_parity", "actual[key] == expected[key]", "True"),
+        (STRESS + "conservation", 'report["inbox_events"] == sum(states.values())', "True"),
+        (STRESS + "unique_effect_count", 'states["delivered"] == len(actual["effects"])', "True"),
+        (STRESS + "dlq_conservation", 'states["dead_lettered"] == len(actual["dlq"])', "True"),
+        (STRESS + "superseded_post", 'all(seq not in superseded for seq, _ in actual["posts"])', "True"),
+        (STRESS + "causal_regression", 'effect["source_sequence"] > last.get(entity, 0)', "True"),
+    ],
+    "scripts/release_candidate": [
+        (RC + "directory_mode", "stat.S_IMODE(info.st_mode) != 0o700", "False"),
+        (RC + "file_mode", "stat.S_IMODE(info.st_mode) != 0o600", "False"),
+        (RC + "single_link", "or info.st_nlink != 1", "or False"),
+        (RC + "extra_entry", "if set(os.listdir(fd)) != expected:", "if False:"),
+        (RC + "size_before_read", "if info.st_size > limit:", "if False:"),
+        (RC + "wrong_checksum_index", 'if contents["SHA256SUMS"] != metadata["SHA256SUMS"]:', "if False:"),
+        (RC + "stale_manifest_pin", "if digest != MANIFEST_SHA256:", "if False:"),
+        (RC + "stale_png_pin", "if _digest(contents[path]) != expected:", "if False:"),
+        (RC + "wrong_supplied_digest", "if manifest_sha256 is not None and digest != manifest_sha256:", "if False:"),
+        (RC + "concurrent_destination", "rename_noreplace = 1", "rename_noreplace = 0"),
+    ],
+    "scripts/architecture": [
+        (ARCH + "stale_diagram", "if raw != render():", "if False:"),
+        (ARCH + "script_element", '"title", "desc", "rect", "text", "path"', '"title", "desc", "rect", "text", "path", "script"'),
+        (ARCH + "external_attribute", "if element.attrib.keys() - attributes:", "if False:"),
+        (ARCH + "external_paint", 'if not re.fullmatch(r"none|#[0-9a-f]{6}", element.get(name, "none")):', "if False:"),
+        (ARCH + "stylesheet_processing_instruction", 'or b"<?" in raw:', ":"),
+    ],
+}
 
 
 def probe(test):
@@ -223,22 +250,22 @@ def probe(test):
         "ran": result.testsRun, "failures": len(result.failures), "errors": len(result.errors),
         "skipped": len(result.skipped), "unexpected": len(result.unexpectedSuccesses),
         "expected": len(result.expectedFailures),
-        "detail": [f"{case}: {trace.splitlines()[-1]}" for case, trace in result.errors],
+        "detail": [f"{case}: {trace.splitlines()[-1]}" for case, trace in result.errors + result.failures],
     }))
 
 
 def run_tests(tree, test):
-    command = [sys.executable, "-I", "-B", __file__, "--probe", test]
+    command = [sys.executable, "-I", "-B", str(tree / "scripts/verify_mutations.py"), "--probe", test]
     env = {"PATH": os.defpath, "HOME": str(tree), "TMPDIR": str(tree), "GIT_PAGER": "cat",
            "PIP_NO_INDEX": "1", "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     result = subprocess.run(command, cwd=tree, env=env, text=True, capture_output=True,
-                            timeout=60, check=True)
+                            timeout=240 if test == "all" else 60, check=True)
     return json.loads(result.stdout)
 
 
 def clean_control(tree):
     result = run_tests(tree, "all")
-    if result["ran"] < 327 or any(result[key] for key in
+    if result["ran"] < 360 or any(result[key] for key in
                                  ("failures", "errors", "skipped", "unexpected", "expected")):
         raise RuntimeError(f"clean control failed: {result}")
     return result["ran"]
@@ -249,8 +276,9 @@ def check_case(job):
     test_id = test if test.startswith("tests.") else f"tests.test_{module}.{module.title()}Tests.test_{test}"
     with tempfile.TemporaryDirectory(dir=clean.parent, prefix="mutant-") as directory:
         tree = Path(directory)
-        copy_tree(clean, tree)
-        path = tree / "webhook_bridge" / f"{module}.py"
+        copy_inputs(clean, tree)
+        subpath = module if module.startswith("scripts/") else "webhook_bridge/" + module
+        path = tree / (subpath + ".py")
         text = path.read_text("utf-8")
         if before == after or text.count(before) != 1:
             return test_id, "mutation must replace one unique fragment"
@@ -271,17 +299,17 @@ def main():
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="bridge-mutations-") as directory:
         clean = Path(directory) / "control"
         clean.mkdir(mode=0o700)
-        copy_tree(ROOT, clean)
+        copy_inputs(ROOT, clean)
         before = clean_control(clean)
         jobs = [(clean, module, *case)
-                for group in (CASES, DELIVERY_CASES) for module, cases in group.items() for case in cases]
+                for group in (CASES, DELIVERY_CASES, RELEASE_CASES) for module, cases in group.items() for case in cases]
         with ProcessPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
             results = list(pool.map(check_case, jobs))
         for test_id, failure in results:
             print(f"FAILED {test_id}: {failure}" if failure else f"KILLED {test_id}")
         after = clean_control(clean)
         killed = sum(failure is None for _, failure in results)
-        if killed != len(jobs) or len(jobs) < 140 or before != after:
+        if killed != len(jobs) or len(jobs) < 158 or before != after:
             raise SystemExit(f"Mutation verification failed ({killed}/{len(jobs)} kills)")
         print(f"MUTATIONS PASS {killed}/{len(jobs)}; clean controls passed before and after")
 
